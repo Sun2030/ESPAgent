@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "esp-agent"
+version = "0.1.0"
+description = "商务卡企业服务平台智能客服一期 MVP（基于 AgentScope 2.0 + FastAPI + TDSQL）"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+authors = [
+    { name = "ESP Agent Team" },
+]
+dependencies = [
+    "agentscope>=2.0.12,<3.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.6.0",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "asyncmy>=0.2.9",
+    "pymysql>=1.1.1",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+observability = [
+    "opentelemetry-api>=1.39.0",
+    "opentelemetry-sdk>=1.39.0",
+    "opentelemetry-exporter-otlp>=1.39.0",
+    # 内网可观测性 SDK（部署于内部 PaaS 环境时按需安装）
+    # "lz91-03-llmetry-sdk",
+    # "lz91-03-opentelemetry-instrumentation-za3802",
+]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/esp_agent"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

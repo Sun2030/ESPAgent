@@ -1,0 +1,29 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments & Packaging
+.venv/
+venv/
+ENV/
+build/
+dist/
+*.egg-info/
+
+# Environment & Secrets (严禁将真实凭据提交入库)
+.env
+.env.*
+!.env.example
+
+# Test & Lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
