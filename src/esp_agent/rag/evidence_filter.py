@@ -209,6 +209,14 @@ def is_condition_compatible_for_direct_qa(part: PartExtraction, std_ev: Evidence
     ):
         return False
 
+    # 6. 核对权限资源点（方案 3.3：承债类型、角色、权限资源点完全匹配才可直出）
+    if (
+        p_cond.permission_points
+        and e_cond.permission_points
+        and not set(e_cond.permission_points).issubset(set(p_cond.permission_points))
+    ):
+        return False
+
     return True
 
 

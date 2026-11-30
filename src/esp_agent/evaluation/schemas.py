@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, computed_field
 
 from esp_agent.domain.enums import (
     CardLiabilityType,
+    ContextTransitionKind,
     DispatchChannel,
     FailureRootCause,
     FeedbackValue,
@@ -52,6 +53,7 @@ class ExpectedPartGold(BaseModel):
     target_object: str
     domain_route: KnowledgeDomainRoute
     needs_clarification: bool = False
+    expected_transition_kind: ContextTransitionKind | None = None
     expected_user_role: UserRole | None = None
     expected_liability_type: CardLiabilityType | None = None
     expected_is_group: bool | None = None

@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import re
 
-from esp_agent.verification.rule_verifier import _check_approval_premise_proximity
+from esp_agent.utils.text_clean import has_manual_section_leak
+from esp_agent.verification.rule_verifier import (
+    _check_approval_premise_proximity,
+    _extract_normalized_numeric_claims,
+)
 
-_SECTION_LEAK_RE = re.compile(r"第?\s*\d+(?:\.\d+)+\s*(?:章节|节)")
 _EXAMPLE_NUM_RE = re.compile(
     r"(?:固定额度为?\s*10[,，]?000\s*元|(?:当前)?额度使用率\s*0%|如\s*B\s*公司作为出账主体)"
 )
@@ -26,18 +29,26 @@ def evaluate_draft_rules(
     *,
     user_raw_query: str = "",
     target_object: str = "",
+    evidence_corpus: str = "",
 ) -> list[str]:
-    """对答复草稿执行零延迟确定性规则预检，返回命中的违规项编码列表."""
+    """对答复草稿（含流式缓冲片段与完稿）执行零延迟确定性规则预检，返回命中的违规项编码列表."""
     violations: list[str] = []
     if not draft_text or not draft_text.strip():
         return ["empty_draft"]
 
-    if _SECTION_LEAK_RE.search(draft_text):
+    if has_manual_section_leak(draft_text):
         violations.append("leaked_manual_section_number")
 
     normalized_query = user_raw_query.replace(",", "").replace("，", "")
     if _EXAMPLE_NUM_RE.search(draft_text) and "10000" not in normalized_query:
         violations.append("copied_static_manual_example_value")
+
+    if evidence_corpus:
+        allowed_nums = _extract_normalized_numeric_claims(f"{user_raw_query}\n{evidence_corpus}")
+        draft_nums = _extract_normalized_numeric_claims(draft_text)
+        ungrounded = sorted(draft_nums - allowed_nums)
+        if ungrounded:
+            violations.append(f"ungrounded_numeric_claim:{','.join(ungrounded)}")
 
     if not _check_approval_premise_proximity(draft_text):
         violations.append("unconditional_immediate_effect_without_approval_premise")

@@ -46,6 +46,10 @@ _INTERROGATIVE_CUES: tuple[str, ...] = (
     "可以吗",
     "为什么",
     "在哪",
+    "哪儿",
+    "谁",
+    "几级",
+    "几个",
     "有优惠吗",
 )
 _CONDITIONAL_PREFIXES: tuple[str, ...] = (
@@ -76,6 +80,10 @@ _CORRECTION_CUES: tuple[str, ...] = (
     "说错了",
     "不是个人承债",
     "不是单位承债",
+    "不是公司承债",
+    "不是普通用户",
+    "不是授权人",
+    "不是集团",
     "不是临额",
     "不是临时额度",
     "我说的是",
@@ -176,35 +184,71 @@ def extract_explicit_user_conditions(
     if gateway_role != UserRole.UNKNOWN:
         explicit_fields.add("user_role")
 
-    if "普通用户" in user_text or "经办人" in user_text:
+    pos_ordinary = (
+        ("普通用户" in user_text and "不是普通用户" not in user_text and "并非普通用户" not in user_text)
+        or ("经办人" in user_text and "不是经办人" not in user_text)
+    )
+    pos_auth = (
+        "授权人" in user_text
+        and "不是授权人" not in user_text
+        and "并非授权人" not in user_text
+    )
+    if pos_ordinary and not pos_auth:
         role = UserRole.ORDINARY
         explicit_fields.add("user_role")
-    elif "授权人" in user_text:
+    elif pos_auth and not pos_ordinary:
         role = UserRole.AUTHORIZER
+        explicit_fields.add("user_role")
+    elif pos_auth and pos_ordinary:
+        if user_text.rfind("授权人") > max(user_text.rfind("普通用户"), user_text.rfind("经办人")):
+            role = UserRole.AUTHORIZER
+        else:
+            role = UserRole.ORDINARY
         explicit_fields.add("user_role")
 
     liability = CardLiabilityType.UNKNOWN
-    # 处理纠正句式（如“不是个人承债，是单位承债卡”）优先取肯定目标
-    if any(k in user_text for k in ("单位承债", "公司承债", "公承卡")) and "不是单位承债" not in user_text:
+    # 处理纠正句式（如“不是个人承债，是单位承债卡”）优先取未被否定的肯定目标
+    pos_corp = any(k in user_text for k in ("单位承债", "公司承债", "公承卡")) and not any(
+        neg in user_text for neg in ("不是单位承债", "不是公司承债", "不是公承卡")
+    )
+    pos_pers = any(k in user_text for k in ("个人承债", "个承卡")) and not any(
+        neg in user_text for neg in ("不是个人承债", "不是个承卡")
+    )
+    if pos_corp and not pos_pers:
         liability = CardLiabilityType.CORPORATE
         explicit_fields.add("liability_type")
-    elif any(k in user_text for k in ("个人承债", "个承卡")) and "不是个人承债" not in user_text:
+    elif pos_pers and not pos_corp:
         liability = CardLiabilityType.PERSONAL
         explicit_fields.add("liability_type")
 
     is_group: bool | None = None
-    if any(
+    pos_group = any(
         k in user_text
         for k in ("集团", "子公司", "成员公司", "关联公司", "10家", "多家公司", "世界500强", "两战客户")
-    ):
-        is_group = True
-        explicit_fields.add("is_group_customer")
-    elif any(k in user_text for k in ("单家公司", "单一公司", "只有一家公司")):
+    ) and not any(neg in user_text for neg in ("不是集团", "非集团"))
+    pos_single = any(k in user_text for k in ("单家公司", "单一公司", "只有一家公司"))
+    if pos_single:
         is_group = False
+        explicit_fields.add("is_group_customer")
+    elif pos_group:
+        is_group = True
         explicit_fields.add("is_group_customer")
 
     has_approval: bool | None = None
-    if any(k in user_text for k in ("未设置复核", "没配审批", "未配置审批", "没有审批流", "未启用复核")):
+    if any(
+        k in user_text
+        for k in (
+            "未设置复核",
+            "未设置二级复核",
+            "没配审批",
+            "没配二级复核",
+            "未配置审批",
+            "没有审批流",
+            "未启用复核",
+            "未开启复核",
+            "没有复核",
+        )
+    ):
         has_approval = False
         explicit_fields.add("has_approval_flow")
     elif any(
@@ -417,6 +461,8 @@ class UnderstandingNormalizer:
                     transition = ContextTransitionKind.SUPPLEMENT_CONDITION
                 else:
                     transition = ContextTransitionKind.FOLLOWUP
+            elif matched_issue is None and transition != ContextTransitionKind.NEW_ISSUE:
+                transition = ContextTransitionKind.NEW_ISSUE
 
             # 3. 事实防污染条件合并：仅允许（历史事项已确认快照 + 本轮用户/网关明示条件）
             sanitized_conditions = self._build_non_polluted_conditions(
@@ -426,42 +472,52 @@ class UnderstandingNormalizer:
                 transition=transition,
             )
 
-            # 若该子问是简短追问（无显式新业务名词）且命中了历史事项，继承该事项的主题与域路由
+            # 若该子问是简短追问或纠正（无显式新动作或无显式新业务名词）且命中了历史事项，继承该事项的上下文
+            clause_action = detect_action_label(clause_text)
+            effective_action = (
+                part.action
+                if (part.action and part.action != "consult")
+                else clause_action
+            )
             if (
-                not answering_pending_app_type
-                and spec is None
-                and matched_issue is not None
+                matched_issue is not None
                 and transition != ContextTransitionKind.NEW_ISSUE
             ):
-                hist_topic = getattr(matched_issue, "topic", "")
-                if hist_topic:
-                    topic = hist_topic
                 snap = IssueContextSnapshot.model_validate(
                     getattr(matched_issue, "context_json", {}) or {}
                 )
-                if snap.last_target_object:
-                    target_object = snap.last_target_object
-                hist_spec = match_topic_spec(target_object)
-                if hist_spec is not None:
-                    domain_route = hist_spec.domain_route
-                elif topic.startswith("data_service"):
-                    domain_route = KnowledgeDomainRoute.DATA_SERVICE
+                if effective_action == "consult" and snap.last_action and snap.last_action != "consult":
+                    effective_action = snap.last_action
+                if not answering_pending_app_type and spec is None:
+                    hist_topic = getattr(matched_issue, "topic", "")
+                    if hist_topic:
+                        topic = hist_topic
+                    if snap.last_target_object:
+                        target_object = snap.last_target_object
+                    hist_spec = match_topic_spec(target_object)
+                    if hist_spec is not None:
+                        domain_route = hist_spec.domain_route
+                    elif topic.startswith("data_service"):
+                        domain_route = KnowledgeDomainRoute.DATA_SERVICE
 
             # 4. 克制追问原则与“不清楚”破环守卫
             needs_clarify, clarify_slot, clarify_q = self._evaluate_restrained_clarification(
                 part=part,
                 topic=topic,
+                domain_route=domain_route,
                 clause_text=clause_text,
                 answering_pending_app_type=answering_pending_app_type,
                 recent_issues=recent_issues,
                 user_uncertain=uncertain_flag,
             )
 
-            # 5. 补齐指代改写（仅当存在实质补全时才保留 rewrite_text）
+            # 5. 补齐指代与跨轮动作改写（仅当存在实质补全时才保留 rewrite_text）
             rewrite = self._build_clean_rewrite(
                 clause_text=clause_text,
                 llm_rewrite=part.rewrite_text,
                 target_object=target_object,
+                effective_action=effective_action,
+                clause_has_explicit_action=(clause_action != "consult"),
                 conditions=sanitized_conditions,
                 matched_issue=matched_issue,
                 transition=transition,
@@ -480,7 +536,7 @@ class UnderstandingNormalizer:
                     question_text=clause_text,
                     rewrite_text=rewrite,
                     target_object=target_object,
-                    action=part.action or detect_action_label(clause_text),
+                    action=effective_action,
                     expected_outcome=part.expected_outcome,
                     known_conditions=sanitized_conditions,
                     domain_route=domain_route,
@@ -604,6 +660,7 @@ class UnderstandingNormalizer:
         *,
         part: PartExtraction,
         topic: str,
+        domain_route: KnowledgeDomainRoute,
         clause_text: str,
         answering_pending_app_type: bool,
         recent_issues: Sequence[object],
@@ -613,7 +670,11 @@ class UnderstandingNormalizer:
         if user_uncertain or answering_pending_app_type:
             return False, None, None
 
-        if topic == "unsupported_out_of_domain":
+        # 库内无明确对应主题或超纲时直接进入检索/知识不足兜底，避免无效反问（方案 3.2 第 4 条）
+        if domain_route == KnowledgeDomainRoute.UNSUPPORTED or topic in (
+            "unsupported_out_of_domain",
+            "general_consult",
+        ):
             return False, None, None
 
         # 同会话上文同时存在 >=2 个不同申请/办理类事项，用户笼统问“申请进度在哪看”
@@ -655,12 +716,14 @@ class UnderstandingNormalizer:
         clause_text: str,
         llm_rewrite: str | None,
         target_object: str,
+        effective_action: str,
+        clause_has_explicit_action: bool,
         conditions: BusinessConditions,
         matched_issue: object | None,
         transition: ContextTransitionKind,
         answering_pending_app_type: bool = False,
     ) -> str | None:
-        """仅在需要补齐跨轮指代或前置条件时生成实质性 `rewrite_text`，否则返回 `None`."""
+        """仅在需要补齐跨轮指代、动作或前置条件时生成实质性 `rewrite_text`，否则返回 `None`."""
         if answering_pending_app_type:
             app_type = conditions.extra.get("application_type", clause_text)
             return f"在商务卡企业服务平台如何查询「{app_type}」的申请或复核进度？"
@@ -673,22 +736,45 @@ class UnderstandingNormalizer:
         if matched_issue is None or transition == ContextTransitionKind.NEW_ISSUE:
             return None
 
-        if target_object and target_object not in clause_text:
-            cond_tags: list[str] = []
-            if conditions.user_role == UserRole.ORDINARY:
-                cond_tags.append("普通用户")
-            elif conditions.user_role == UserRole.AUTHORIZER:
-                cond_tags.append("企业授权人")
-            if conditions.liability_type == CardLiabilityType.PERSONAL:
-                cond_tags.append("个人承债商务卡")
-            elif conditions.liability_type == CardLiabilityType.CORPORATE:
-                cond_tags.append("单位承债商务卡")
-            if conditions.is_group_customer is True:
-                cond_tags.append("集团客户")
+        action_label_cn = {
+            "adjust": "调整流程与生效条件",
+            "apply": "申请办理流程",
+            "prepare_materials": "申请材料要求",
+            "consult_fee_and_discount": "收费与减免规则",
+            "integrate_system": "系统对接方式",
+            "configure": "配置方法",
+            "update": "修改维护步骤",
+            "cancel": "注销办理与复核规则",
+            "export": "导出操作步骤",
+            "query": "查询路径",
+            "check_eligibility": "支持范围与适用规则",
+            "explain_rule": "规则原因说明",
+        }.get(effective_action, "")
 
-            prefix = "、".join(cond_tags)
-            if prefix:
-                return f"针对{target_object}（{prefix}）：{clause_text}"
-            return f"针对{target_object}：{clause_text}"
+        cond_tags: list[str] = []
+        if conditions.user_role == UserRole.ORDINARY:
+            cond_tags.append("普通用户")
+        elif conditions.user_role == UserRole.AUTHORIZER:
+            cond_tags.append("企业授权人")
+        if conditions.liability_type == CardLiabilityType.PERSONAL:
+            cond_tags.append("个人承债商务卡")
+        elif conditions.liability_type == CardLiabilityType.CORPORATE:
+            cond_tags.append("单位承债商务卡")
+        if conditions.is_group_customer is True:
+            cond_tags.append("集团客户")
+        elif conditions.is_group_customer is False:
+            cond_tags.append("单家公司")
+
+        needs_obj = bool(target_object and target_object not in clause_text)
+        needs_inherited_action = bool(not clause_has_explicit_action and action_label_cn)
+        needs_inherited_cond = any(tag not in clause_text for tag in cond_tags)
+
+        if needs_obj or needs_inherited_action or (
+            transition in (ContextTransitionKind.CORRECT_CONDITION, ContextTransitionKind.SUPPLEMENT_CONDITION)
+            and needs_inherited_cond
+        ):
+            prefix = f"（{'、'.join(cond_tags)}）" if cond_tags else ""
+            action_part = f"的{action_label_cn}" if needs_inherited_action else ""
+            return f"针对{target_object}{prefix}{action_part}：{clause_text}"
 
         return None

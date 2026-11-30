@@ -74,6 +74,12 @@ class QualityMetricsCalculator:
                     all_parts_ok = False
                     break
                 if (
+                    gold.expected_transition_kind is not None
+                    and actual.transition_kind != gold.expected_transition_kind
+                ):
+                    all_parts_ok = False
+                    break
+                if (
                     gold.expected_user_role is not None
                     and actual.known_conditions.user_role != gold.expected_user_role
                 ):

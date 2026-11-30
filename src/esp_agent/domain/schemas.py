@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 from typing import Any, Literal
 
@@ -209,6 +210,21 @@ class RecommendedItem(BaseModel):
     display_text: str
 
 
+class TurnIntakeOutcome(BaseModel):
+    """入口幂等受理结果契约（解耦仓储实现与主编排器）."""
+
+    model_config = {"arbitrary_types_allowed": True}
+
+    session_pk: int
+    session_key: str
+    turn: Any
+    worker_token: str | None = None
+    is_replayed: bool = False
+    replayed_answer: str | None = None
+    replayed_issue_ids: list[int] = Field(default_factory=list)
+    replayed_recommendations: list[RecommendedItem] = Field(default_factory=list)
+
+
 # ==============================================================================
 # 4. 对外 HTTP / SSE 接口请求与响应契约
 # ==============================================================================
@@ -219,9 +235,10 @@ class ChatRequest(BaseModel):
     cornum: str = Field(default="", description="所属企业/公司编号")
     session_id: str | None = Field(default=None, description="会话标识，为空则新建会话")
     client_request_id: str = Field(
+        default_factory=lambda: uuid.uuid4().hex,
         min_length=1,
         max_length=64,
-        description="客户端请求幂等号（同一 session_id 下唯一防重）",
+        description="客户端请求幂等号（同一 session_id 下唯一防重；兼容旧前端缺省自动生成）",
     )
     query: str = Field(min_length=1, max_length=2000, description="用户提问内容")
     source: TurnSource = Field(default=TurnSource.USER_INPUT, description="提问入口来源")
@@ -275,6 +292,7 @@ class FeedbackSubmitRequest(BaseModel):
     """双层评价提交请求体（支持初次评价与改评追加）."""
 
     user_id: str = Field(min_length=1)
+    cornum: str = Field(default="")
     session_id: str = Field(min_length=1)
     scope: FeedbackScope = Field(description="turn(轮次有用/无用) 或 issue(事项已解决/未解决)")
     turn_id: int | None = Field(default=None)

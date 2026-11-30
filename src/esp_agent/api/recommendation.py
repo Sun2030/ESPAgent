@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
 
 from esp_agent.api.deps import ServiceContainer, get_container
-from esp_agent.db.models import AgentSessionORM
 from esp_agent.domain.enums import CardStatus, ImpressionSurface
-from esp_agent.domain.exceptions import CardPublishGateError, OptimisticLockConflictError
+from esp_agent.domain.exceptions import (
+    CardPublishGateError,
+    OptimisticLockConflictError,
+    SessionPermissionError,
+)
 from esp_agent.domain.schemas import (
     CardCreateRequest,
     CardResponse,
@@ -30,30 +30,15 @@ async def fetch_home_recommendations(
     container: ServiceContainer = Depends(get_container),
 ) -> list[RecommendedItem]:
     """拉取首页已上架且与当前角色兼容的通用推荐题，幂等登记 `t_agent_impression`."""
-    now = datetime.now(UTC).replace(tzinfo=None)
-    async with container.db.transaction() as tx:
-        sess = (
-            await tx.execute(
-                select(AgentSessionORM).where(AgentSessionORM.session_key == req.session_id)
-            )
-        ).scalar_one_or_none()
-        if sess is None:
-            sess = AgentSessionORM(
-                id=container.id_gen.next_id(),
-                session_key=req.session_id,
-                user_id=req.user_id,
-                cornum=req.cornum,
-                user_role=req.user_role.value,
-                title="",
-                status="active",
-                created_at=now,
-                updated_at=now,
-            )
-            tx.add(sess)
-            await tx.flush()
-        elif sess.user_id != req.user_id:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权访问该会话")
-        session_pk = sess.id
+    try:
+        session_pk = await container.ops_repo.ensure_session(
+            user_id=req.user_id,
+            cornum=req.cornum,
+            session_key=req.session_id,
+            user_role=req.user_role,
+        )
+    except SessionPermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
     raw_cards = await container.ops_repo.fetch_home_cards(limit=max(req.limit * 3, 12))
     compatible_cards = _filter_engine.filter_home_cards(
@@ -69,7 +54,10 @@ async def fetch_home_recommendations(
         turn_id=None,
         surface=ImpressionSurface.HOME,
         request_token=req.request_token,
-        items=[(int(getattr(c, "id")), str(getattr(c, "display_question")), None) for c in compatible_cards],
+        items=[
+            (int(getattr(c, "id")), str(getattr(c, "display_question")), None)
+            for c in compatible_cards
+        ],
     )
 
 

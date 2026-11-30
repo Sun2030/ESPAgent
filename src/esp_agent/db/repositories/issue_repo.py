@@ -29,11 +29,14 @@ class IssueRepository:
         return datetime.now(UTC).replace(tzinfo=None)
 
     async def list_recent_issues(self, *, session_pk: int, limit: int = 5) -> list[AgentIssueORM]:
-        """按 `(session_id, updated_at)` 倒序读取当前会话最近活跃事项."""
+        """按 `(session_id, updated_at)` 倒序读取当前会话最近活跃（未关闭）事项."""
         async with self._db.session() as db_sess:
             stmt = (
                 select(AgentIssueORM)
-                .where(AgentIssueORM.session_id == session_pk)
+                .where(
+                    AgentIssueORM.session_id == session_pk,
+                    AgentIssueORM.lifecycle != IssueLifecycle.CLOSED.value,
+                )
                 .order_by(AgentIssueORM.updated_at.desc())
                 .limit(limit)
             )
