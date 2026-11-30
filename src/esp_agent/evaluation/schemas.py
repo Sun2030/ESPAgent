@@ -13,10 +13,12 @@ from pydantic import BaseModel, Field, computed_field
 
 from esp_agent.domain.enums import (
     CardLiabilityType,
+    DispatchChannel,
     FailureRootCause,
     KnowledgeDomainRoute,
     UserRole,
 )
+from esp_agent.domain.schemas import PartExtraction
 
 
 class MetricRatio(BaseModel):
@@ -60,6 +62,41 @@ class UnderstandingEvalSample(BaseModel):
     query: str
     gateway_role: UserRole = UserRole.UNKNOWN
     expected_parts: list[ExpectedPartGold] = Field(min_length=1)
+
+
+class EvidenceRecallEvalSample(BaseModel):
+    """指标 2（必需证据召回齐备率）单子问题离线隔离评测样本."""
+
+    sample_id: str
+    part: PartExtraction
+    kb_has_complete_evidence: bool = Field(
+        default=True,
+        description="库中是否确有完整依据（为 False 时按规范不计入指标 2 分母，转业务补齐知识清单）",
+    )
+    required_entry_ids: set[str] = Field(
+        default_factory=set,
+        description="标准问答 Top-5 与手册 Top-5 候选并集必须完整覆盖的条目 ID 集合",
+    )
+
+
+class EvidenceSelectionEvalSample(BaseModel):
+    """指标 3（证据选用正确率）单子问题离线隔离评测样本."""
+
+    sample_id: str
+    part: PartExtraction
+    required_adopted_ids: set[str] = Field(
+        default_factory=set,
+        description="必须被选入 adopted_evidences 的核心证据 ID",
+    )
+    forbidden_adopted_ids: set[str] = Field(
+        default_factory=set,
+        description="严禁混入 adopted_evidences 的错业务干扰或被否决冲突证据 ID",
+    )
+    expected_conflict_ids: set[str] = Field(
+        default_factory=set,
+        description="应当被识别并隔离至 conflict_evidences 的冲突证据 ID",
+    )
+    expected_channel: DispatchChannel | None = None
 
 
 class OfflineEvalTriggerRequest(BaseModel):

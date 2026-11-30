@@ -239,47 +239,58 @@ class CustomerServiceOrchestrator:
             part_result_updates: dict[int, str] = {}
             decisions: list[PartRetrievalDecision] = []
             for part in executable_parts:
-                std_res, manual_res = await self._retriever.retrieve_both(part)
-                decision = self._retriever.adjudicate_dispatch(
-                    part=part,
-                    std_result=std_res,
-                    manual_result=manual_res,
-                )
+                exec_trace = await self._retriever.retrieve_and_adjudicate(part)
+                decision = exec_trace.decision
                 decisions.append(decision)
 
                 part_db_id = part_row_by_seq[part.seq].id
                 part_result_updates[part_db_id] = decision.channel.value
 
-                await self._trace_repo.record_search(
-                    part_id=part_db_id,
-                    round_no=1,
-                    source_kind=std_res.source_kind,
-                    route_key=std_res.route_key,
-                    status=std_res.status,
-                    error_code=std_res.error_code,
-                    retained_evidences=[
-                        ev
-                        for ev in (decision.adopted_evidences + decision.conflict_evidences)
-                        if ev.source_kind == std_res.source_kind
-                    ],
-                )
-                await self._trace_repo.record_search(
-                    part_id=part_db_id,
-                    round_no=1,
-                    source_kind=manual_res.source_kind,
-                    route_key=manual_res.route_key,
-                    status=manual_res.status,
-                    error_code=manual_res.error_code,
-                    retained_evidences=[
-                        ev
-                        for ev in (
-                            decision.adopted_evidences
-                            + decision.supplementary_evidences
-                            + decision.conflict_evidences
-                        )
-                        if ev.source_kind == manual_res.source_kind
-                    ],
-                )
+                total_rounds = len(exec_trace.rounds)
+                for rnd in exec_trace.rounds:
+                    is_final_round = rnd.round_no == total_rounds
+                    std_retained = (
+                        [
+                            ev
+                            for ev in (decision.adopted_evidences + decision.conflict_evidences)
+                            if ev.source_kind == rnd.std_result.source_kind
+                        ]
+                        if is_final_round
+                        else []
+                    )
+                    manual_retained = (
+                        [
+                            ev
+                            for ev in (
+                                decision.adopted_evidences
+                                + decision.supplementary_evidences
+                                + decision.conflict_evidences
+                            )
+                            if ev.source_kind == rnd.manual_result.source_kind
+                        ]
+                        if is_final_round
+                        else []
+                    )
+                    await self._trace_repo.record_search(
+                        part_id=part_db_id,
+                        round_no=rnd.round_no,
+                        source_kind=rnd.std_result.source_kind,
+                        route_key=rnd.std_result.route_key,
+                        status=rnd.std_result.status,
+                        error_code=rnd.std_result.error_code,
+                        query_override=rnd.query_override,
+                        retained_evidences=std_retained,
+                    )
+                    await self._trace_repo.record_search(
+                        part_id=part_db_id,
+                        round_no=rnd.round_no,
+                        source_kind=rnd.manual_result.source_kind,
+                        route_key=rnd.manual_result.route_key,
+                        status=rnd.manual_result.status,
+                        error_code=rnd.manual_result.error_code,
+                        query_override=rnd.query_override,
+                        retained_evidences=manual_retained,
+                    )
 
             # --- 阶段 3：直出快通道 vs 常规缓冲生成 + 发送前分层校验 ---
             if (
