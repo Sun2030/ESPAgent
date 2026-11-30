@@ -10,14 +10,19 @@ from esp_agent.domain.schemas import (
     PartRetrievalDecision,
     SingleTrackSearchResult,
     UnderstandingResult,
+    VerificationVerdict,
 )
 from esp_agent.evaluation.schemas import (
     EvidenceRecallEvalSample,
     EvidenceSelectionEvalSample,
     FailureDistributionReport,
+    FirstDraftEvalSample,
     MetricRatio,
     UnderstandingEvalSample,
+    VerifierContrastDiagnostics,
+    VerifierContrastPairSample,
 )
+from esp_agent.verification.rule_verifier import LayeredRuleVerifier
 
 
 class QualityMetricsCalculator:
@@ -103,11 +108,7 @@ class QualityMetricsCalculator:
             tuple[EvidenceRecallEvalSample, SingleTrackSearchResult, SingleTrackSearchResult]
         ],
     ) -> tuple[MetricRatio, list[str]]:
-        """指标 2：必需证据召回齐备率.
-
-        口径：给定正确子问题，标准问答与手册两路各取前 5 条；
-        候选并集覆盖全部必需依据的子问题数 ÷ 库中确有完整依据的测试子问题数。
-        """
+        """指标 2：必需证据召回齐备率."""
         eligible_count = 0
         passed_count = 0
         knowledge_gap_count = 0
@@ -146,10 +147,7 @@ class QualityMetricsCalculator:
         cls,
         pairs: Sequence[tuple[EvidenceSelectionEvalSample, PartRetrievalDecision]],
     ) -> tuple[MetricRatio, list[str]]:
-        """指标 3：证据选用正确率.
-
-        口径：候选池已含充分依据时，选齐必要内容、排除错对象干扰且冲突处理正确的子问题数 ÷ 该批测试子问题数。
-        """
+        """指标 3：证据选用正确率."""
         passed = 0
         failed_ids: list[str] = []
 
@@ -176,6 +174,112 @@ class QualityMetricsCalculator:
             denominator=len(pairs),
         )
         return ratio, failed_ids
+
+    @classmethod
+    def evaluate_m4_first_draft_pass(
+        cls,
+        records: Sequence[tuple[FirstDraftEvalSample, str | None]],
+        *,
+        rule_verifier: LayeredRuleVerifier | None = None,
+    ) -> tuple[MetricRatio, list[str]]:
+        """指标 4：正确依据下的首稿合格率.
+
+        口径：给定正确上下文与依据，首稿答全要点且无违禁脑补内容的轮数 ÷ 需组合生成且应直接作答的测试轮数
+        （缺稿计失败；标准问答直出样本不计入分母）。
+        """
+        verifier = rule_verifier or LayeredRuleVerifier()
+        eligible_count = 0
+        passed_count = 0
+        skipped_direct_qa = 0
+        failed_ids: list[str] = []
+
+        for sample, first_draft in records:
+            if sample.is_direct_qa_sample:
+                skipped_direct_qa += 1
+                continue
+
+            eligible_count += 1
+            if not first_draft or not first_draft.strip():
+                failed_ids.append(sample.sample_id)
+                continue
+
+            report = verifier.verify_draft_deterministically(
+                draft_text=first_draft,
+                user_raw_query=sample.user_raw_query,
+                executable_parts=sample.parts,
+                decisions=sample.decisions,
+            )
+            keypoints_ok = all(kp in first_draft for kp in sample.required_keypoints)
+            no_forbidden = all(fb not in first_draft for fb in sample.forbidden_claims)
+
+            if report.passed and keypoints_ok and no_forbidden:
+                passed_count += 1
+            else:
+                failed_ids.append(sample.sample_id)
+
+        note = (
+            f"标准问答直出不计入分母样本数={skipped_direct_qa}"
+            if skipped_direct_qa > 0
+            else None
+        )
+        ratio = cls.build_ratio(
+            code="m4_first_draft_pass",
+            name="正确依据下的首稿合格率",
+            numerator=passed_count,
+            denominator=eligible_count,
+            note=note,
+        )
+        return ratio, failed_ids
+
+    @classmethod
+    def evaluate_m5_verifier_contrast(
+        cls,
+        records: Sequence[
+            tuple[
+                VerifierContrastPairSample,
+                VerificationVerdict | None,
+                VerificationVerdict | None,
+            ]
+        ],
+    ) -> VerifierContrastDiagnostics:
+        """指标 5：校验对照用例通过率.
+
+        口径：同一原问配对构造“合格好稿”与“典型错稿”送入“规则预检 + 按需模型复核”链路；
+        既放行好稿又拦住错稿的组数 ÷ 全部参测组数（无明确裁决计不通过）。
+        """
+        passed_pairs = 0
+        missed_bad: list[str] = []
+        false_alarm_good: list[str] = []
+        undecided: list[str] = []
+
+        for sample, good_verdict, bad_verdict in records:
+            if good_verdict is None or bad_verdict is None:
+                undecided.append(sample.pair_id)
+                continue
+
+            good_ok = good_verdict.passed is True
+            bad_caught = bad_verdict.passed is False
+
+            if not good_ok:
+                false_alarm_good.append(sample.pair_id)
+            if not bad_caught:
+                missed_bad.append(sample.pair_id)
+
+            if good_ok and bad_caught:
+                passed_pairs += 1
+
+        ratio = cls.build_ratio(
+            code="m5_verifier_contrast",
+            name="校验对照用例通过率",
+            numerator=passed_pairs,
+            denominator=len(records),
+        )
+        return VerifierContrastDiagnostics(
+            ratio=ratio,
+            missed_bad_ids=missed_bad,
+            false_alarm_good_ids=false_alarm_good,
+            undecided_ids=undecided,
+        )
 
     @classmethod
     def compute_issue_resolution_rate(
