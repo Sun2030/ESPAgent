@@ -1,11 +1,12 @@
-"""一期 8 项核心质量指标计算器（离线单环节 1~5 + 线上抽检 6~8）."""
+"""一期 8 项核心质量指标全量计算器（离线单环节 1~5 + 线上端到端抽检 6~8）."""
 
 from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
+from datetime import datetime
 
-from esp_agent.domain.enums import FailureRootCause
+from esp_agent.domain.enums import FailureRootCause, FeedbackValue
 from esp_agent.domain.schemas import (
     PartRetrievalDecision,
     SingleTrackSearchResult,
@@ -17,7 +18,10 @@ from esp_agent.evaluation.schemas import (
     EvidenceSelectionEvalSample,
     FailureDistributionReport,
     FirstDraftEvalSample,
+    IssueFeedbackVersionRecord,
+    IssueWindowSample,
     MetricRatio,
+    OnlineTurnAuditSample,
     UnderstandingEvalSample,
     VerifierContrastDiagnostics,
     VerifierContrastPairSample,
@@ -26,7 +30,7 @@ from esp_agent.verification.rule_verifier import LayeredRuleVerifier
 
 
 class QualityMetricsCalculator:
-    """严格按《商务卡智能客服一期改造技术方案》第五章口径构建指标报告."""
+    """严格按《商务卡智能客服一期改造技术方案》第五章口径构建全 8 项指标报告."""
 
     @staticmethod
     def build_ratio(
@@ -182,11 +186,7 @@ class QualityMetricsCalculator:
         *,
         rule_verifier: LayeredRuleVerifier | None = None,
     ) -> tuple[MetricRatio, list[str]]:
-        """指标 4：正确依据下的首稿合格率.
-
-        口径：给定正确上下文与依据，首稿答全要点且无违禁脑补内容的轮数 ÷ 需组合生成且应直接作答的测试轮数
-        （缺稿计失败；标准问答直出样本不计入分母）。
-        """
+        """指标 4：正确依据下的首稿合格率."""
         verifier = rule_verifier or LayeredRuleVerifier()
         eligible_count = 0
         passed_count = 0
@@ -242,11 +242,7 @@ class QualityMetricsCalculator:
             ]
         ],
     ) -> VerifierContrastDiagnostics:
-        """指标 5：校验对照用例通过率.
-
-        口径：同一原问配对构造“合格好稿”与“典型错稿”送入“规则预检 + 按需模型复核”链路；
-        既放行好稿又拦住错稿的组数 ÷ 全部参测组数（无明确裁决计不通过）。
-        """
+        """指标 5：校验对照用例通过率."""
         passed_pairs = 0
         missed_bad: list[str] = []
         false_alarm_good: list[str] = []
@@ -282,6 +278,100 @@ class QualityMetricsCalculator:
         )
 
     @classmethod
+    def evaluate_m6_and_m8_online_sampling(
+        cls,
+        samples: Sequence[OnlineTurnAuditSample],
+    ) -> tuple[MetricRatio, FailureDistributionReport, list[int]]:
+        """指标 6（线上整轮答复合格率）与指标 8（不合格答复主因分布）同批随机抽样联合统计.
+
+        严格遵循统计通则：
+        - 负反馈定向样本（`is_negative_feedback_targeted=True`）单列返回，绝不混入随机抽样分母；
+        - 口径待定样本（`is_pending_policy=True`）单列旁注，不计入指标 6 分子分母；
+        - 无输出（`has_output=False`）或任一子问未正确处理判不合格，并唯一归入一个主因。
+        """
+        random_eligible: list[OnlineTurnAuditSample] = []
+        pending_policy_count = 0
+        targeted_neg_turn_ids: list[int] = []
+
+        for s in samples:
+            if s.is_negative_feedback_targeted:
+                targeted_neg_turn_ids.append(s.turn_id)
+                continue
+            if s.is_pending_policy:
+                pending_policy_count += 1
+                continue
+            random_eligible.append(s)
+
+        passed_turns = 0
+        failed_causes: list[FailureRootCause] = []
+
+        for s in random_eligible:
+            if s.has_output and s.all_parts_qualified:
+                passed_turns += 1
+            else:
+                cause = s.failure_root_cause or (
+                    FailureRootCause.SERVICE_ERROR
+                    if not s.has_output
+                    else FailureRootCause.PENDING_AUDIT
+                )
+                failed_causes.append(cause)
+
+        notes: list[str] = []
+        if pending_policy_count:
+            notes.append(f"口径待定单列样本数={pending_policy_count}")
+        if targeted_neg_turn_ids:
+            notes.append(f"负反馈定向单列样本数={len(targeted_neg_turn_ids)}")
+
+        m6_ratio = cls.build_ratio(
+            code="m6_online_turn_pass",
+            name="线上整轮答复合格率",
+            numerator=passed_turns,
+            denominator=len(random_eligible),
+            note="；".join(notes) if notes else None,
+        )
+        m8_report = cls.compute_failure_root_cause_distribution(
+            root_causes_of_failed_turns=failed_causes,
+            total_sampled_turns=len(random_eligible),
+        )
+        return m6_ratio, m8_report, targeted_neg_turn_ids
+
+    @classmethod
+    def evaluate_m7_issue_resolution_window(
+        cls,
+        *,
+        issues: Sequence[IssueWindowSample],
+        feedback_events: Sequence[IssueFeedbackVersionRecord],
+        cutoff_at: datetime,
+    ) -> MetricRatio:
+        """指标 7：咨询事项解决率（按观察窗口期已满事项 + 截止时点最新有效评价版本统计）."""
+        matured_ids = {iss.issue_id for iss in issues if iss.window_matured}
+        latest_by_issue: dict[int, IssueFeedbackVersionRecord] = {}
+
+        for ev in feedback_events:
+            if ev.issue_id not in matured_ids or ev.created_at > cutoff_at:
+                continue
+            prev = latest_by_issue.get(ev.issue_id)
+            if prev is None or ev.version_no > prev.version_no:
+                latest_by_issue[ev.issue_id] = ev
+
+        evaluated_count = len(latest_by_issue)
+        resolved_count = sum(
+            1 for ev in latest_by_issue.values() if ev.feedback_value == FeedbackValue.RESOLVED
+        )
+        unknown_count = len(matured_ids) - evaluated_count
+
+        return cls.build_ratio(
+            code="m7_issue_resolution",
+            name="咨询事项解决率",
+            numerator=resolved_count,
+            denominator=evaluated_count,
+            note=(
+                f"已评价数 / 可评价总数 = {evaluated_count} / {len(matured_ids)}；"
+                f"未评价(结果未知)={unknown_count}"
+            ),
+        )
+
+    @classmethod
     def compute_issue_resolution_rate(
         cls,
         *,
@@ -289,13 +379,14 @@ class QualityMetricsCalculator:
         evaluated_issues: int,
         total_eligible_issues: int,
     ) -> MetricRatio:
-        """指标 7：咨询事项解决率（旁注“已评价数 / 可评价总数”）."""
+        """指标 7 快捷汇总接口（直接给定聚合计数）."""
+        unknown = max(0, total_eligible_issues - evaluated_issues)
         return cls.build_ratio(
             code="m7_issue_resolution",
             name="咨询事项解决率",
             numerator=resolved_issues,
             denominator=evaluated_issues,
-            note=f"已评价数 / 可评价总数 = {evaluated_issues} / {total_eligible_issues}",
+            note=f"已评价数 / 可评价总数 = {evaluated_issues} / {total_eligible_issues}；未评价(结果未知)={unknown}",
         )
 
     @classmethod

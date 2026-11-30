@@ -1,4 +1,4 @@
-"""一期质量度量体系数据结构（对齐方案第五章 8 项核心指标）.
+"""一期质量度量体系数据结构（完整覆盖方案第五章 8 项核心指标：离线 1~5 + 线上 6~8）.
 
 统计通则：
 - 所有指标同时记录分子件数 `numerator` 与分母基数 `denominator`；
@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field
@@ -15,6 +16,7 @@ from esp_agent.domain.enums import (
     CardLiabilityType,
     DispatchChannel,
     FailureRootCause,
+    FeedbackValue,
     KnowledgeDomainRoute,
     UserRole,
 )
@@ -140,10 +142,54 @@ class VerifierContrastDiagnostics(BaseModel):
     undecided_ids: list[str] = Field(default_factory=list, description="无明确裁决样本 ID")
 
 
-class OfflineEvalTriggerRequest(BaseModel):
-    """触发离线单环节隔离评测（指标 1~5）请求体."""
+class OnlineTurnAuditSample(BaseModel):
+    """指标 6 & 指标 8 线上抽检已受理轮次质检样本."""
 
-    dataset_path: str = Field(description="离线标注基准集文件路径")
+    turn_id: int
+    has_output: bool = Field(default=True, description="是否正常发布了答复（无输出判不合格）")
+    all_parts_qualified: bool = Field(
+        description="轮内所有子问题是否均得到正确处理（合理澄清判合格；答偏/无据断言判不合格）"
+    )
+    is_pending_policy: bool = Field(
+        default=False,
+        description="是否为业务口径待定样本（单列旁注，不计入指标 6 分子分母）",
+    )
+    is_negative_feedback_targeted: bool = Field(
+        default=False,
+        description="是否为负反馈定向抽检样本（按规范单列分析，不混入随机抽样分母）",
+    )
+    failure_root_cause: FailureRootCause | None = Field(
+        default=None,
+        description="若不合格，唯一归入的可证实主因（指标 8）",
+    )
+
+
+class IssueFeedbackVersionRecord(BaseModel):
+    """事项评价追加事件记录（用于指标 7 按观察窗口截止时点取最新明确评价）."""
+
+    issue_id: int
+    version_no: int = Field(ge=1)
+    feedback_value: Literal[FeedbackValue.RESOLVED, FeedbackValue.UNRESOLVED]
+    created_at: datetime
+
+
+class IssueWindowSample(BaseModel):
+    """指标 7 咨询事项观察窗口样本."""
+
+    issue_id: int
+    window_matured: bool = Field(
+        default=True,
+        description="观察窗口期是否已满（仅统计观察窗口期已满的事项）",
+    )
+
+
+class OfflineEvalTriggerRequest(BaseModel):
+    """触发离线单环节隔离评测（指标 1~5，默认可直接使用内置 17 组实测基准集）请求体."""
+
+    dataset_path: str = Field(
+        default="builtin://golden_17_qa",
+        description="离线标注基准集路径（默认使用内置 17 组实测问答基准集）",
+    )
     stages: list[
         Literal[
             "m1_understanding",
@@ -161,7 +207,7 @@ class OfflineEvalTriggerRequest(BaseModel):
             "m5_verifier_contrast",
         ]
     )
-    batch_tag: str = Field(default="mvp_baseline")
+    batch_tag: str = Field(default="mvp_golden_17")
 
 
 class FailureDistributionReport(BaseModel):

@@ -17,3 +17,7 @@ class RequestIdempotencyConflictError(ValueError):
 
 class StaleWorkerTokenError(RuntimeError):
     """工作节点令牌失效或租约已被接管，阻止超时旧任务覆盖新结果."""
+
+
+class CardPublishGateError(ValueError):
+    """推荐题卡未满足上架门禁条件（缺少知识依据或未通过三类问法核验）."""
