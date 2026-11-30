@@ -3,16 +3,22 @@
 直接针对实测暴露的典型问题设计确定性拦截规则：
 1. 泄露手册章节号（如“详见5.4章节”、“第7.2节”）；
 2. 无据照抄手册静态示例数值（如截图中“固定额度为10,000元，当前额度使用率0%”）；
-3. 断言“实时生效”却遗漏企业复核/审批流生效前提；
-4. 跨业务表面词跑偏（如问“临时额度”却输出“员工编号管理/下载员工编号模板”）。
+3. 断言“实时生效”却遗漏企业复核/审批流前提，或将审批前提与生效结论前后脱节；
+4. 跨业务表面词跑偏（如问“临时额度”却输出“员工编号管理/下载员工编号模板”）；
+5. 凭“常规管理逻辑”脑补手册未提及的状态套话。
 """
 
 from __future__ import annotations
 
 import re
 
+from esp_agent.verification.rule_verifier import _check_approval_premise_proximity
+
 _SECTION_LEAK_RE = re.compile(r"第?\s*\d+(?:\.\d+)+\s*(?:章节|节)")
-_EXAMPLE_NUM_RE = re.compile(r"(?:固定额度为?\s*10[,，]?000\s*元|(?:当前)?额度使用率\s*0%)")
+_EXAMPLE_NUM_RE = re.compile(
+    r"(?:固定额度为?\s*10[,，]?000\s*元|(?:当前)?额度使用率\s*0%|如\s*B\s*公司作为出账主体)"
+)
+_SPECULATIVE_RE = re.compile(r"(?:手册未明确提及|手册未直接提及|根据商务卡常规管理逻辑)")
 
 
 def evaluate_draft_rules(
@@ -33,10 +39,12 @@ def evaluate_draft_rules(
     if _EXAMPLE_NUM_RE.search(draft_text) and "10000" not in normalized_query:
         violations.append("copied_static_manual_example_value")
 
-    if "实时生效" in draft_text and not any(kw in draft_text for kw in ("审批", "复核")):
+    if not _check_approval_premise_proximity(draft_text):
         violations.append("unconditional_immediate_effect_without_approval_premise")
 
-    # 典型跨业务防跑偏规则：目标对象是额度，草稿却引导维护员工编号模板
+    if _SPECULATIVE_RE.search(draft_text):
+        violations.append("speculative_unverified_inference")
+
     effective_target = target_object or user_raw_query
     if (
         "额度" in effective_target

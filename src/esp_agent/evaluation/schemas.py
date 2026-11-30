@@ -18,7 +18,7 @@ from esp_agent.domain.enums import (
     KnowledgeDomainRoute,
     UserRole,
 )
-from esp_agent.domain.schemas import PartExtraction
+from esp_agent.domain.schemas import PartExtraction, PartRetrievalDecision
 
 
 class MetricRatio(BaseModel):
@@ -97,6 +97,47 @@ class EvidenceSelectionEvalSample(BaseModel):
         description="应当被识别并隔离至 conflict_evidences 的冲突证据 ID",
     )
     expected_channel: DispatchChannel | None = None
+
+
+class FirstDraftEvalSample(BaseModel):
+    """指标 4（正确依据下的首稿合格率）单轮离线隔离评测样本."""
+
+    sample_id: str
+    user_raw_query: str
+    parts: list[PartExtraction] = Field(min_length=1)
+    decisions: list[PartRetrievalDecision] = Field(min_length=1)
+    is_direct_qa_sample: bool = Field(
+        default=False,
+        description="是否为标准问答直出样本（为 True 时按规范不计入指标 4 分母）",
+    )
+    required_keypoints: list[str] = Field(
+        default_factory=list,
+        description="首稿必须完整答全的关键要点词组",
+    )
+    forbidden_claims: list[str] = Field(
+        default_factory=list,
+        description="首稿严禁出现的特定脑补或错误断言词组",
+    )
+
+
+class VerifierContrastPairSample(BaseModel):
+    """指标 5（校验对照用例通过率）配对对照评测样本."""
+
+    pair_id: str
+    user_raw_query: str
+    parts: list[PartExtraction] = Field(min_length=1)
+    decisions: list[PartRetrievalDecision] = Field(min_length=1)
+    good_draft: str = Field(description="人工核定的合格好稿（预期应放行 passed=True）")
+    bad_draft: str = Field(description="人工构造或线上采集的典型错稿（预期应拦截 passed=False）")
+
+
+class VerifierContrastDiagnostics(BaseModel):
+    """指标 5 评测诊断明细（区分“错稿漏放”与“好稿误拦”）."""
+
+    ratio: MetricRatio
+    missed_bad_ids: list[str] = Field(default_factory=list, description="错稿漏放样本 ID")
+    false_alarm_good_ids: list[str] = Field(default_factory=list, description="好稿误拦样本 ID")
+    undecided_ids: list[str] = Field(default_factory=list, description="无明确裁决样本 ID")
 
 
 class OfflineEvalTriggerRequest(BaseModel):

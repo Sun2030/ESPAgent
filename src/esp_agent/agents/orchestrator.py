@@ -47,7 +47,7 @@ from esp_agent.domain.schemas import (
     UnderstandingResult,
     VerificationVerdict,
 )
-from esp_agent.rag.dual_retriever import DualTrackRetriever
+from esp_agent.rag.dual_retriever import DualTrackRetriever, PartRetrievalExecution
 from esp_agent.sse.protocol import (
     SSEFrame,
     make_end_frame,
@@ -59,6 +59,11 @@ from esp_agent.sse.protocol import (
 )
 from esp_agent.understanding import IssueContextManager, UnderstandingNormalizer
 from esp_agent.utils.text_clean import compute_request_hash, strip_manual_section_numbers
+from esp_agent.verification import (
+    AgentScopeExecutionAdapter,
+    GenerationVerificationPipeline,
+    LayeredRuleVerifier,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +97,14 @@ class CustomerServiceOrchestrator:
         self._ops_repo = ops_repo
         self._understanding_normalizer = UnderstandingNormalizer()
         self._issue_context_mgr = IssueContextManager(issue_repo)
+        self._rule_verifier = LayeredRuleVerifier()
+        self._gen_verify_pipeline = GenerationVerificationPipeline(
+            agent_port=AgentScopeExecutionAdapter(agent_factory),
+            retriever=dual_retriever,
+            rule_verifier=self._rule_verifier,
+            max_repair_rounds=settings.max_repair_rounds,
+            cs_handoff_guide=settings.cs_handoff_guide,
+        )
 
     async def stream_turn(self, req: ChatRequest) -> AsyncGenerator[SSEFrame, None]:
         """执行单轮对话并产出 SSE 帧流（进度实时推送 + 正文校验落库后整轮放行）."""
@@ -194,15 +207,21 @@ class CustomerServiceOrchestrator:
                 part_issue_pairs=part_issue_pairs,
             )
 
-            # 若全部子问题均需先澄清关键条件，直接走澄清收尾（对应事项已置为 awaiting_clarification）
+            # 若全部子问题均需先澄清关键条件，直接走澄清收尾（澄清发送前同样需过出站校验）
             clarify_parts = [p for p in understanding.parts if p.needs_clarification]
             executable_parts = [p for p in understanding.parts if not p.needs_clarification]
 
             if clarify_parts and not executable_parts:
-                clarify_text = "\n".join(
+                raw_clarify = "\n".join(
                     p.clarification_question or f"请补充关于「{p.target_object}」的具体业务条件。"
                     for p in clarify_parts
                 )
+                clarify_text, ok = self._rule_verifier.sanitize_and_verify_outbound_text(
+                    raw_clarify
+                )
+                if not ok:
+                    raise RuntimeError("CLARIFICATION_OUTBOUND_VERIFY_FAILED")
+
                 await self._turn_repo.publish_turn_atomically(
                     session_pk=intake.session_pk,
                     turn_id=turn_id,
@@ -238,8 +257,11 @@ class CustomerServiceOrchestrator:
             part_row_by_seq = {row.seq: row for row in part_rows}
             part_result_updates: dict[int, str] = {}
             decisions: list[PartRetrievalDecision] = []
+            exec_traces: dict[int, PartRetrievalExecution] = {}
+
             for part in executable_parts:
                 exec_trace = await self._retriever.retrieve_and_adjudicate(part)
+                exec_traces[part.seq] = exec_trace
                 decision = exec_trace.decision
                 decisions.append(decision)
 
@@ -248,51 +270,14 @@ class CustomerServiceOrchestrator:
 
                 total_rounds = len(exec_trace.rounds)
                 for rnd in exec_trace.rounds:
-                    is_final_round = rnd.round_no == total_rounds
-                    std_retained = (
-                        [
-                            ev
-                            for ev in (decision.adopted_evidences + decision.conflict_evidences)
-                            if ev.source_kind == rnd.std_result.source_kind
-                        ]
-                        if is_final_round
-                        else []
-                    )
-                    manual_retained = (
-                        [
-                            ev
-                            for ev in (
-                                decision.adopted_evidences
-                                + decision.supplementary_evidences
-                                + decision.conflict_evidences
-                            )
-                            if ev.source_kind == rnd.manual_result.source_kind
-                        ]
-                        if is_final_round
-                        else []
-                    )
-                    await self._trace_repo.record_search(
-                        part_id=part_db_id,
-                        round_no=rnd.round_no,
-                        source_kind=rnd.std_result.source_kind,
-                        route_key=rnd.std_result.route_key,
-                        status=rnd.std_result.status,
-                        error_code=rnd.std_result.error_code,
-                        query_override=rnd.query_override,
-                        retained_evidences=std_retained,
-                    )
-                    await self._trace_repo.record_search(
-                        part_id=part_db_id,
-                        round_no=rnd.round_no,
-                        source_kind=rnd.manual_result.source_kind,
-                        route_key=rnd.manual_result.route_key,
-                        status=rnd.manual_result.status,
-                        error_code=rnd.manual_result.error_code,
-                        query_override=rnd.query_override,
-                        retained_evidences=manual_retained,
+                    await self._persist_search_round(
+                        part_db_id=part_db_id,
+                        rnd=rnd,
+                        decision=decision,
+                        is_final_round=(rnd.round_no == total_rounds),
                     )
 
-            # --- 阶段 3：直出快通道 vs 常规缓冲生成 + 发送前分层校验 ---
+            # --- 阶段 3：直出快通道 vs 服务端缓冲生成 + 分层校验与靶向修复闭环 ---
             if (
                 len(decisions) == 1
                 and decisions[0].channel == DispatchChannel.FAST_DIRECT_QA
@@ -319,18 +304,48 @@ class CustomerServiceOrchestrator:
                     display_text="正在整理操作步骤与适用前提...",
                 )
 
-                gen_answer, final_reply_kind, final_strategy = (
-                    await self._generate_and_verify_buffered(
+                async def _on_enter_verifying() -> None:
+                    await self._turn_repo.advance_state(
                         turn_id=turn_id,
                         worker_token=worker_token,
-                        req=req,
-                        executable_parts=executable_parts,
-                        clarify_parts=clarify_parts,
-                        decisions=decisions,
-                        progress_callback=None,
+                        new_state=TurnState.VERIFYING,
                     )
+
+                async def _on_repair_extra_search(
+                    part_seq: int,
+                    trace: PartRetrievalExecution,
+                    round_no: int,
+                ) -> None:
+                    part_db_id = part_row_by_seq[part_seq].id
+                    target_rnd = next(r for r in trace.rounds if r.round_no == round_no)
+                    await self._persist_search_round(
+                        part_db_id=part_db_id,
+                        rnd=target_rnd,
+                        decision=trace.decision,
+                        is_final_round=True,
+                    )
+
+                buffered_out = await self._gen_verify_pipeline.run_buffered_loop(
+                    user_raw_query=req.query,
+                    executable_parts=executable_parts,
+                    clarify_parts=clarify_parts,
+                    decisions=decisions,
+                    exec_traces=exec_traces,
+                    on_verifying_stage=_on_enter_verifying,
+                    on_extra_search=_on_repair_extra_search,
                 )
-                final_answer = self._append_partial_clarifications(gen_answer, clarify_parts)
+                final_answer = self._append_partial_clarifications(
+                    buffered_out.final_answer, clarify_parts
+                )
+                final_reply_kind = buffered_out.reply_kind
+                final_strategy = buffered_out.strategy_id
+
+            # 所有出口（直出、常规组合、有限答复、客服指引）发布前统一经安全终检；连兜底都失败时记为技术失败
+            final_answer, outbound_ok = self._rule_verifier.sanitize_and_verify_outbound_text(
+                final_answer
+            )
+            if not outbound_ok:
+                raise RuntimeError("OUTBOUND_FINAL_VERIFY_FAILED")
 
             await self._trace_repo.update_part_result_codes(part_result_updates)
 
@@ -421,9 +436,60 @@ class CustomerServiceOrchestrator:
             replayed=replayed,
         )
 
-    # ==========================================================================
-    # 内部阶段实现（模块一：意图拆解、防污染继承与局部澄清隔离已完备）
-    # ==========================================================================
+    async def _persist_search_round(
+        self,
+        *,
+        part_db_id: int,
+        rnd: object,
+        decision: PartRetrievalDecision,
+        is_final_round: bool,
+    ) -> None:
+        from esp_agent.rag.dual_retriever import SearchRoundRecord
+
+        assert isinstance(rnd, SearchRoundRecord)
+        std_retained = (
+            [
+                ev
+                for ev in (decision.adopted_evidences + decision.conflict_evidences)
+                if ev.source_kind == rnd.std_result.source_kind
+            ]
+            if is_final_round
+            else []
+        )
+        manual_retained = (
+            [
+                ev
+                for ev in (
+                    decision.adopted_evidences
+                    + decision.supplementary_evidences
+                    + decision.conflict_evidences
+                )
+                if ev.source_kind == rnd.manual_result.source_kind
+            ]
+            if is_final_round
+            else []
+        )
+        await self._trace_repo.record_search(
+            part_id=part_db_id,
+            round_no=rnd.round_no,
+            source_kind=rnd.std_result.source_kind,
+            route_key=rnd.std_result.route_key,
+            status=rnd.std_result.status,
+            error_code=rnd.std_result.error_code,
+            query_override=rnd.query_override,
+            retained_evidences=std_retained,
+        )
+        await self._trace_repo.record_search(
+            part_id=part_db_id,
+            round_no=rnd.round_no,
+            source_kind=rnd.manual_result.source_kind,
+            route_key=rnd.manual_result.route_key,
+            status=rnd.manual_result.status,
+            error_code=rnd.manual_result.error_code,
+            query_override=rnd.query_override,
+            retained_evidences=manual_retained,
+        )
+
     async def _run_understanding(
         self,
         *,
@@ -493,102 +559,6 @@ class CustomerServiceOrchestrator:
             return answered_text
         clarify_block = "\n".join(f"- {q}" for q in missing)
         return f"{answered_text.rstrip()}\n\n**另外，以下问题需请您补充确认**：\n{clarify_block}"
-
-    async def _generate_and_verify_buffered(
-        self,
-        *,
-        turn_id: int,
-        worker_token: str,
-        req: ChatRequest,
-        executable_parts: list[PartExtraction],
-        clarify_parts: list[PartExtraction],
-        decisions: list[PartRetrievalDecision],
-        progress_callback: None = None,
-    ) -> tuple[str, ReplyKind, str]:
-        """服务端缓冲流式生成 + 分层校验（规则预检优先 + 按需语义复核）与靶向修复循环骨架."""
-        del progress_callback
-        repair_instruction = ""
-
-        for attempt in range(self._settings.max_repair_rounds + 1):
-            draft_agent = self._agents.create_answer_draft_agent(user_raw_query=req.query)
-            draft_input = json.dumps(
-                {
-                    "parts": [p.model_dump(mode="json") for p in executable_parts],
-                    "pending_clarify_parts": [
-                        p.model_dump(mode="json") for p in clarify_parts
-                    ],
-                    "retrieval_decisions": [d.model_dump(mode="json") for d in decisions],
-                    "repair_instruction": repair_instruction,
-                },
-                ensure_ascii=False,
-            )
-            draft_msg = await draft_agent.reply(
-                inputs=UserMsg(name="orchestrator", content=draft_input)
-            )
-            draft_text = strip_manual_section_numbers(draft_msg.get_text_content())
-
-            await self._turn_repo.advance_state(
-                turn_id=turn_id,
-                worker_token=worker_token,
-                new_state=TurnState.VERIFYING,
-            )
-
-            # 第一层：读取 `BufferedDraftPrecheckMiddleware` 同步规则预检结果
-            precheck_violations: list[str] = list(
-                draft_msg.metadata.get("precheck_violations", [])
-            )
-            if precheck_violations:
-                repair_instruction = (
-                    f"上一版草稿触发确定性规则拦截：{precheck_violations}。"
-                    "请删除手册示例数字与章节号，并确保将复核/审批流前提紧邻生效结论一并说明。"
-                )
-                continue
-
-            # 第二层：按需触发语义复核模型（MVP 骨架预留，后续按高风险动作精细化开关）
-            verdict = await self._run_semantic_verification(
-                parts=executable_parts,
-                decisions=decisions,
-                draft_text=draft_text,
-            )
-            if verdict.passed or verdict.action == RepairAction.PASS:
-                return draft_text, ReplyKind.COMPOSED_ANSWER, f"v1_composed_r{attempt}"
-
-            if verdict.action == RepairAction.DEGRADE_FALLBACK:
-                break
-            repair_instruction = verdict.repair_instruction or "请严格贴合给定证据重写步骤。"
-
-        # 超过最大修复次数仍未收敛：安全降级为有限答复/人工客服引导
-        fallback_text = self._build_fallback_reply(decisions, clarify_parts)
-        return fallback_text, ReplyKind.LIMITED_ANSWER, "v1_degraded_limited"
-
-    async def _run_semantic_verification(
-        self,
-        *,
-        parts: list[PartExtraction],
-        decisions: list[PartRetrievalDecision],
-        draft_text: str,
-    ) -> VerificationVerdict:
-        """调用 `SemanticVerifierAgent` 执行完稿关键语义复核."""
-        verifier = self._agents.create_semantic_verifier_agent()
-        verify_payload = json.dumps(
-            {
-                "parts": [p.model_dump(mode="json") for p in parts],
-                "adopted_evidences": [
-                    ev.model_dump(mode="json")
-                    for d in decisions
-                    for ev in d.adopted_evidences
-                ],
-                "draft_answer": draft_text,
-            },
-            ensure_ascii=False,
-        )
-        msg = await verifier.reply(
-            inputs=UserMsg(name="verifier_input", content=verify_payload),
-            structured_schema=VerificationVerdict,
-        )
-        if msg.structured_output:
-            return VerificationVerdict.model_validate(msg.structured_output)
-        return VerificationVerdict(passed=True, action=RepairAction.PASS)
 
     def _build_fallback_reply(
         self,

@@ -6,9 +6,12 @@ from .schemas import (
     EvidenceSelectionEvalSample,
     ExpectedPartGold,
     FailureDistributionReport,
+    FirstDraftEvalSample,
     MetricRatio,
     OfflineEvalTriggerRequest,
     UnderstandingEvalSample,
+    VerifierContrastDiagnostics,
+    VerifierContrastPairSample,
 )
 
 __all__ = [
@@ -16,8 +19,11 @@ __all__ = [
     "EvidenceSelectionEvalSample",
     "ExpectedPartGold",
     "FailureDistributionReport",
+    "FirstDraftEvalSample",
     "MetricRatio",
     "OfflineEvalTriggerRequest",
     "QualityMetricsCalculator",
     "UnderstandingEvalSample",
+    "VerifierContrastDiagnostics",
+    "VerifierContrastPairSample",
 ]
