@@ -12,15 +12,29 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
 from esp_agent.config import Settings
 from esp_agent.domain.enums import KnowledgeDomainRoute, KnowledgeSourceKind, SearchStatus
 from esp_agent.domain.schemas import BusinessConditions, EvidenceRef, SingleTrackSearchResult
+from esp_agent.rag.evidence_filter import enrich_evidence_metadata
 
 logger = logging.getLogger(__name__)
+
+
+class RAGSearchProtocol(Protocol):
+    """单路知识检索抽象协议（解耦内网 KPlus HTTP 客户端与离线评测/单测检索桩）."""
+
+    async def search_single_track(
+        self,
+        *,
+        query: str,
+        source_kind: KnowledgeSourceKind,
+        route_key: KnowledgeDomainRoute,
+        top_k: int | None = None,
+    ) -> SingleTrackSearchResult: ...
 
 
 class KPlusRAGClient:
@@ -179,7 +193,9 @@ class KPlusRAGClient:
                 query_used=query,
             )
         except Exception as exc:
-            logger.exception("KPlus 检索异常: source=%s route=%s err=%s", source_kind, route_key, exc)
+            logger.exception(
+                "KPlus 检索异常: source=%s route=%s err=%s", source_kind, route_key, exc
+            )
             return SingleTrackSearchResult(
                 source_kind=source_kind,
                 route_key=route_key,
@@ -207,10 +223,14 @@ class KPlusRAGClient:
         source_kind: KnowledgeSourceKind,
         route_key: KnowledgeDomainRoute,
     ) -> EvidenceRef:
-        """将 KPlus 原始切片转换为带条目 ID 与章节定位的结构化 `EvidenceRef`."""
+        """将 KPlus 原始切片转换为富化章节定位与适用条件的结构化 `EvidenceRef`."""
         meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
         entry_id = str(
-            raw.get("chunkId") or raw.get("docId") or raw.get("id") or meta.get("entry_id") or "unknown"
+            raw.get("chunkId")
+            or raw.get("docId")
+            or raw.get("id")
+            or meta.get("entry_id")
+            or "unknown"
         )
         section_locator = meta.get("section") or raw.get("sectionLocator")
         conditions_raw = meta.get("conditions")
@@ -219,7 +239,7 @@ class KPlusRAGClient:
             if isinstance(conditions_raw, dict)
             else BusinessConditions()
         )
-        return EvidenceRef(
+        base_ev = EvidenceRef(
             source_kind=source_kind,
             route_key=route_key,
             entry_id=entry_id,
@@ -229,6 +249,7 @@ class KPlusRAGClient:
             score=float(raw.get("score") or 0.0),
             applicable_conditions=conditions,
         )
+        return enrich_evidence_metadata(base_ev)
 
     async def close(self) -> None:
         if not self._external_client:

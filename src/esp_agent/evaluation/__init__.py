@@ -2,6 +2,8 @@
 
 from .metrics import QualityMetricsCalculator
 from .schemas import (
+    EvidenceRecallEvalSample,
+    EvidenceSelectionEvalSample,
     ExpectedPartGold,
     FailureDistributionReport,
     MetricRatio,
@@ -10,6 +12,8 @@ from .schemas import (
 )
 
 __all__ = [
+    "EvidenceRecallEvalSample",
+    "EvidenceSelectionEvalSample",
     "ExpectedPartGold",
     "FailureDistributionReport",
     "MetricRatio",

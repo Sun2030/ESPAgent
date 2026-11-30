@@ -6,8 +6,14 @@ from collections import Counter
 from collections.abc import Sequence
 
 from esp_agent.domain.enums import FailureRootCause
-from esp_agent.domain.schemas import UnderstandingResult
+from esp_agent.domain.schemas import (
+    PartRetrievalDecision,
+    SingleTrackSearchResult,
+    UnderstandingResult,
+)
 from esp_agent.evaluation.schemas import (
+    EvidenceRecallEvalSample,
+    EvidenceSelectionEvalSample,
     FailureDistributionReport,
     MetricRatio,
     UnderstandingEvalSample,
@@ -39,11 +45,7 @@ class QualityMetricsCalculator:
         cls,
         pairs: Sequence[tuple[UnderstandingEvalSample, UnderstandingResult]],
     ) -> tuple[MetricRatio, list[str]]:
-        """指标 1：理解与澄清正确率.
-
-        口径：意图(topic/domain_route)、子问题拆分数量与核心对象、关键条件提取及“是否需澄清”
-        全部正确的轮数 ÷ 已标注测试轮数；返回 `(MetricRatio, 失败 sample_id 列表)`。
-        """
+        """指标 1：理解与澄清正确率."""
         passed = 0
         failed_ids: list[str] = []
 
@@ -89,6 +91,87 @@ class QualityMetricsCalculator:
         ratio = cls.build_ratio(
             code="m1_understanding",
             name="理解与澄清正确率",
+            numerator=passed,
+            denominator=len(pairs),
+        )
+        return ratio, failed_ids
+
+    @classmethod
+    def evaluate_m2_evidence_recall(
+        cls,
+        records: Sequence[
+            tuple[EvidenceRecallEvalSample, SingleTrackSearchResult, SingleTrackSearchResult]
+        ],
+    ) -> tuple[MetricRatio, list[str]]:
+        """指标 2：必需证据召回齐备率.
+
+        口径：给定正确子问题，标准问答与手册两路各取前 5 条；
+        候选并集覆盖全部必需依据的子问题数 ÷ 库中确有完整依据的测试子问题数。
+        """
+        eligible_count = 0
+        passed_count = 0
+        knowledge_gap_count = 0
+        failed_ids: list[str] = []
+
+        for sample, std_res, manual_res in records:
+            if not sample.kb_has_complete_evidence:
+                knowledge_gap_count += 1
+                continue
+
+            eligible_count += 1
+            top5_union_ids = {c.entry_id for c in std_res.candidates[:5]} | {
+                c.entry_id for c in manual_res.candidates[:5]
+            }
+            if sample.required_entry_ids.issubset(top5_union_ids):
+                passed_count += 1
+            else:
+                failed_ids.append(sample.sample_id)
+
+        note = (
+            f"库中无完整资料不计入分母样本数={knowledge_gap_count}"
+            if knowledge_gap_count > 0
+            else None
+        )
+        ratio = cls.build_ratio(
+            code="m2_evidence_recall",
+            name="必需证据召回齐备率",
+            numerator=passed_count,
+            denominator=eligible_count,
+            note=note,
+        )
+        return ratio, failed_ids
+
+    @classmethod
+    def evaluate_m3_evidence_selection(
+        cls,
+        pairs: Sequence[tuple[EvidenceSelectionEvalSample, PartRetrievalDecision]],
+    ) -> tuple[MetricRatio, list[str]]:
+        """指标 3：证据选用正确率.
+
+        口径：候选池已含充分依据时，选齐必要内容、排除错对象干扰且冲突处理正确的子问题数 ÷ 该批测试子问题数。
+        """
+        passed = 0
+        failed_ids: list[str] = []
+
+        for sample, decision in pairs:
+            adopted_ids = {ev.entry_id for ev in decision.adopted_evidences}
+            conflict_ids = {ev.entry_id for ev in decision.conflict_evidences}
+
+            has_all_required = sample.required_adopted_ids.issubset(adopted_ids)
+            has_no_forbidden = sample.forbidden_adopted_ids.isdisjoint(adopted_ids)
+            conflicts_handled = sample.expected_conflict_ids.issubset(conflict_ids)
+            channel_ok = (
+                sample.expected_channel is None or decision.channel == sample.expected_channel
+            )
+
+            if has_all_required and has_no_forbidden and conflicts_handled and channel_ok:
+                passed += 1
+            else:
+                failed_ids.append(sample.sample_id)
+
+        ratio = cls.build_ratio(
+            code="m3_evidence_selection",
+            name="证据选用正确率",
             numerator=passed,
             denominator=len(pairs),
         )
