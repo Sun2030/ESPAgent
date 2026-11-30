@@ -57,6 +57,7 @@ from esp_agent.sse.protocol import (
     make_recommendations_frame,
     make_session_frame,
 )
+from esp_agent.understanding import IssueContextManager, UnderstandingNormalizer
 from esp_agent.utils.text_clean import compute_request_hash, strip_manual_section_numbers
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,8 @@ class CustomerServiceOrchestrator:
         self._issue_repo = issue_repo
         self._trace_repo = trace_repo
         self._ops_repo = ops_repo
+        self._understanding_normalizer = UnderstandingNormalizer()
+        self._issue_context_mgr = IssueContextManager(issue_repo)
 
     async def stream_turn(self, req: ChatRequest) -> AsyncGenerator[SSEFrame, None]:
         """执行单轮对话并产出 SSE 帧流（进度实时推送 + 正文校验落库后整轮放行）."""
@@ -163,21 +166,27 @@ class CustomerServiceOrchestrator:
 
             recent_issues = await self._issue_repo.list_recent_issues(
                 session_pk=intake.session_pk,
-                limit=3,
+                limit=5,
             )
-            understanding = await self._run_understanding(req=req, recent_issues=recent_issues)
+            dialogue_window = await self._turn_repo.get_recent_dialogue_window(
+                session_pk=intake.session_pk,
+                exclude_message_id=intake.turn.user_message_id,
+                max_messages=6,
+            )
+            understanding = await self._run_understanding(
+                req=req,
+                recent_issues=recent_issues,
+                dialogue_window=dialogue_window,
+            )
 
-            part_issue_pairs: list[tuple[PartExtraction, int]] = []
-            issue_ids: list[int] = []
-            for part in understanding.parts:
-                bound_issue_id = await self._bind_or_create_issue(
-                    session_pk=intake.session_pk,
-                    part=part,
-                    recent_issues=recent_issues,
-                )
-                part_issue_pairs.append((part, bound_issue_id))
-                if bound_issue_id not in issue_ids:
-                    issue_ids.append(bound_issue_id)
+            part_issue_pairs, issue_ids = await self._issue_context_mgr.bind_parts_for_turn(
+                session_pk=intake.session_pk,
+                turn_id=turn_id,
+                parts=understanding.parts,
+                recent_issues=recent_issues,
+                gateway_role=req.user_role,
+                gateway_permissions=req.permission_points,
+            )
 
             part_rows = await self._trace_repo.save_parts(
                 session_pk=intake.session_pk,
@@ -185,7 +194,7 @@ class CustomerServiceOrchestrator:
                 part_issue_pairs=part_issue_pairs,
             )
 
-            # 若全部子问题均需先澄清关键条件，直接走澄清收尾（事项已置为 awaiting_clarification）
+            # 若全部子问题均需先澄清关键条件，直接走澄清收尾（对应事项已置为 awaiting_clarification）
             clarify_parts = [p for p in understanding.parts if p.needs_clarification]
             executable_parts = [p for p in understanding.parts if not p.needs_clarification]
 
@@ -215,7 +224,7 @@ class CustomerServiceOrchestrator:
                 )
                 return
 
-            # --- 阶段 2：按子问题双路并行检索与快慢分流 ---
+            # --- 阶段 2：按子问题双路并行检索与快慢分流（局部澄清子问互不阻塞） ---
             await self._turn_repo.advance_state(
                 turn_id=turn_id,
                 worker_token=worker_token,
@@ -227,6 +236,7 @@ class CustomerServiceOrchestrator:
             )
 
             part_row_by_seq = {row.seq: row for row in part_rows}
+            part_result_updates: dict[int, str] = {}
             decisions: list[PartRetrievalDecision] = []
             for part in executable_parts:
                 std_res, manual_res = await self._retriever.retrieve_both(part)
@@ -237,8 +247,9 @@ class CustomerServiceOrchestrator:
                 )
                 decisions.append(decision)
 
-                # 落库两路独立检索核心依据留痕
                 part_db_id = part_row_by_seq[part.seq].id
+                part_result_updates[part_db_id] = decision.channel.value
+
                 await self._trace_repo.record_search(
                     part_id=part_db_id,
                     round_no=1,
@@ -273,12 +284,14 @@ class CustomerServiceOrchestrator:
             # --- 阶段 3：直出快通道 vs 常规缓冲生成 + 发送前分层校验 ---
             if (
                 len(decisions) == 1
-                and not clarify_parts
                 and decisions[0].channel == DispatchChannel.FAST_DIRECT_QA
                 and decisions[0].direct_standard_answer
             ):
-                final_answer = strip_manual_section_numbers(decisions[0].direct_standard_answer)
-                final_reply_kind = ReplyKind.DIRECT_QA
+                base_answer = strip_manual_section_numbers(decisions[0].direct_standard_answer)
+                final_answer = self._append_partial_clarifications(base_answer, clarify_parts)
+                final_reply_kind = (
+                    ReplyKind.DIRECT_QA if not clarify_parts else ReplyKind.COMPOSED_ANSWER
+                )
                 final_strategy = decisions[0].strategy_id
             elif all(d.channel == DispatchChannel.FALLBACK_CHANNEL for d in decisions):
                 final_answer = self._build_fallback_reply(decisions, clarify_parts)
@@ -295,7 +308,7 @@ class CustomerServiceOrchestrator:
                     display_text="正在整理操作步骤与适用前提...",
                 )
 
-                final_answer, final_reply_kind, final_strategy = (
+                gen_answer, final_reply_kind, final_strategy = (
                     await self._generate_and_verify_buffered(
                         turn_id=turn_id,
                         worker_token=worker_token,
@@ -306,6 +319,9 @@ class CustomerServiceOrchestrator:
                         progress_callback=None,
                     )
                 )
+                final_answer = self._append_partial_clarifications(gen_answer, clarify_parts)
+
+            await self._trace_repo.update_part_result_codes(part_result_updates)
 
             # --- 阶段 4：TDSQL 事务级原子落库与 SSE 整轮发布 ---
             await self._turn_repo.publish_turn_atomically(
@@ -395,16 +411,16 @@ class CustomerServiceOrchestrator:
         )
 
     # ==========================================================================
-    # 内部阶段实现骨架（Step 2 功能开发阶段逐步扩充细粒度规则与策略）
+    # 内部阶段实现（模块一：意图拆解、防污染继承与局部澄清隔离已完备）
     # ==========================================================================
     async def _run_understanding(
         self,
         *,
         req: ChatRequest,
         recent_issues: list,
+        dialogue_window: list[dict[str, str]],
     ) -> UnderstandingResult:
-        """调用 AgentScope 2.0 `UnderstandingAgent` 执行结构化拆题与四要素提取."""
-        agent = self._agents.create_understanding_agent()
+        """调用 AgentScope 2.0 `UnderstandingAgent` 并经确定性守卫校准（异常降级至规则拆题）."""
         issues_ctx = [
             {
                 "issue_id": item.id,
@@ -419,65 +435,53 @@ class CustomerServiceOrchestrator:
                 "user_query": req.query,
                 "gateway_user_role": req.user_role.value,
                 "gateway_permission_points": req.permission_points,
+                "recent_dialogue_window": dialogue_window,
                 "recent_issues": issues_ctx,
             },
             ensure_ascii=False,
         )
-        msg = await agent.reply(
-            inputs=UserMsg(name="user", content=prompt),
-            structured_schema=UnderstandingResult,
-        )
-        if msg.structured_output:
-            return UnderstandingResult.model_validate(msg.structured_output)
-
-        # 结构化输出异常时的安全最小兜底
-        return UnderstandingResult(
-            parts=[
-                PartExtraction(
-                    seq=1,
-                    transition_kind=ContextTransitionKind.NEW_ISSUE,
-                    topic="general_consult",
-                    intent_code="general_query",
-                    question_text=req.query,
-                    target_object=req.query[:32],
-                    action="consult",
-                )
-            ]
-        )
-
-    async def _bind_or_create_issue(
-        self,
-        *,
-        session_pk: int,
-        part: PartExtraction,
-        recent_issues: list,
-    ) -> int:
-        """根据上下文关联类型绑定已有事项（按乐观锁更新已确认条件）或开启新咨询事项."""
-        lifecycle = (
-            IssueLifecycle.AWAITING_CLARIFICATION
-            if part.needs_clarification
-            else IssueLifecycle.ACTIVE
-        )
-        confirmed = part.known_conditions.model_dump(mode="json")
-
-        if part.transition_kind != ContextTransitionKind.NEW_ISSUE and recent_issues:
-            target_issue = recent_issues[0]
-            merged_ctx = {**target_issue.context_json, **confirmed}
-            await self._issue_repo.update_issue_with_optimistic_lock(
-                issue_id=target_issue.id,
-                expected_rev=target_issue.rev,
-                lifecycle=lifecycle,
-                confirmed_context=merged_ctx,
+        try:
+            agent = self._agents.create_understanding_agent()
+            msg = await agent.reply(
+                inputs=UserMsg(name="user", content=prompt),
+                structured_schema=UnderstandingResult,
             )
-            return int(target_issue.id)
+            if msg.structured_output:
+                raw_parsed = UnderstandingResult.model_validate(msg.structured_output)
+                return self._understanding_normalizer.normalize_and_guard(
+                    raw_result=raw_parsed,
+                    user_raw_query=req.query,
+                    gateway_role=req.user_role,
+                    gateway_permissions=req.permission_points,
+                    recent_issues=recent_issues,
+                )
+        except Exception as exc:
+            logger.warning("UnderstandingAgent 结构化调用降级至确定性拆题引擎: %s", exc)
 
-        new_issue = await self._issue_repo.create_issue(
-            session_pk=session_pk,
-            topic=part.topic,
-            lifecycle=lifecycle,
-            confirmed_context=confirmed,
+        return self._understanding_normalizer.decompose_by_rules(
+            query=req.query,
+            gateway_role=req.user_role,
+            gateway_permissions=req.permission_points,
+            recent_issues=recent_issues,
         )
-        return int(new_issue.id)
+
+    @staticmethod
+    def _append_partial_clarifications(
+        answered_text: str,
+        clarify_parts: list[PartExtraction],
+    ) -> str:
+        """当同轮既有可答子问题又有待澄清子问题时，互不阻塞合并输出."""
+        if not clarify_parts:
+            return answered_text
+        questions = [
+            p.clarification_question or f"请补充关于「{p.target_object}」的具体条件。"
+            for p in clarify_parts
+        ]
+        missing = [q for q in questions if q not in answered_text]
+        if not missing:
+            return answered_text
+        clarify_block = "\n".join(f"- {q}" for q in missing)
+        return f"{answered_text.rstrip()}\n\n**另外，以下问题需请您补充确认**：\n{clarify_block}"
 
     async def _generate_and_verify_buffered(
         self,

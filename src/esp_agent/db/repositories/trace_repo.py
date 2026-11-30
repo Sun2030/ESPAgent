@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from sqlalchemy import update
+
 from esp_agent.db.engine import TDSQLDatabaseManager
 from esp_agent.db.models import AgentPartORM, AgentSearchORM
 from esp_agent.domain.enums import KnowledgeDomainRoute, KnowledgeSourceKind, SearchStatus
@@ -57,6 +59,7 @@ class TraceRepository:
                         "action": part.action,
                         "expected_outcome": part.expected_outcome,
                         "known_conditions": part.known_conditions.model_dump(mode="json"),
+                        "user_uncertain": part.user_uncertain,
                     },
                     result_code="clarify" if part.needs_clarification else "pending",
                     created_at=now,
@@ -65,6 +68,18 @@ class TraceRepository:
                 records.append(row)
             await tx.flush()
         return records
+
+    async def update_part_result_codes(self, part_results: dict[int, str]) -> None:
+        """按子问题主键回写本轮各子问题的最终处理结果码 `result_code`."""
+        if not part_results:
+            return
+        async with self._db.transaction() as tx:
+            for part_id, code in part_results.items():
+                await tx.execute(
+                    update(AgentPartORM)
+                    .where(AgentPartORM.id == part_id)
+                    .values(result_code=code[:32])
+                )
 
     async def record_search(
         self,

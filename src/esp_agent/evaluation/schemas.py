@@ -11,7 +11,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field
 
-from esp_agent.domain.enums import FailureRootCause
+from esp_agent.domain.enums import (
+    CardLiabilityType,
+    FailureRootCause,
+    KnowledgeDomainRoute,
+    UserRole,
+)
 
 
 class MetricRatio(BaseModel):
@@ -36,8 +41,29 @@ class MetricRatio(BaseModel):
         return round(self.numerator / self.denominator, 4)
 
 
+class ExpectedPartGold(BaseModel):
+    """指标 1（理解与澄清正确率）单个子问题的离线评测金标."""
+
+    topic: str
+    target_object: str
+    domain_route: KnowledgeDomainRoute
+    needs_clarification: bool = False
+    expected_user_role: UserRole | None = None
+    expected_liability_type: CardLiabilityType | None = None
+    expected_is_group: bool | None = None
+
+
+class UnderstandingEvalSample(BaseModel):
+    """指标 1 单轮离线隔离评测样本（含条件纠正与切题样本）."""
+
+    sample_id: str
+    query: str
+    gateway_role: UserRole = UserRole.UNKNOWN
+    expected_parts: list[ExpectedPartGold] = Field(min_length=1)
+
+
 class OfflineEvalTriggerRequest(BaseModel):
-    """触发离线单环节隔离评测（指标 1~5）请求体骨架."""
+    """触发离线单环节隔离评测（指标 1~5）请求体."""
 
     dataset_path: str = Field(description="离线标注基准集文件路径")
     stages: list[

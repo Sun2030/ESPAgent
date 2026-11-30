@@ -17,19 +17,12 @@ from sqlalchemy import select, update
 from esp_agent.db.engine import TDSQLDatabaseManager
 from esp_agent.db.models import AgentMessageORM, AgentSessionORM, AgentTurnORM
 from esp_agent.domain.enums import ReplyKind, TurnSource, TurnState, UserRole
+from esp_agent.domain.exceptions import (
+    RequestIdempotencyConflictError,
+    SessionPermissionError,
+    StaleWorkerTokenError,
+)
 from esp_agent.utils.snowflake import SnowflakeGenerator
-
-
-class SessionPermissionError(PermissionError):
-    """会话归属用户或企业号不匹配."""
-
-
-class RequestIdempotencyConflictError(ValueError):
-    """同一 `client_request_id` 携带了不同的请求内容摘要."""
-
-
-class StaleWorkerTokenError(RuntimeError):
-    """工作节点令牌失效或租约已被接管，阻止旧任务覆盖新结果."""
 
 
 @dataclass(slots=True)
@@ -280,6 +273,46 @@ class TurnRepository:
                     updated_at=now,
                 )
             )
+
+    async def get_recent_dialogue_window(
+        self,
+        *,
+        session_pk: int,
+        exclude_message_id: int | None = None,
+        max_messages: int = 6,
+        max_total_chars: int = 3000,
+    ) -> list[dict[str, str]]:
+        """按受控窗口与字符预算读取最近对话消息（解决旧版全量注入爆 Token 问题）.
+
+        注意：此窗口仅用于辅助指代消解与话题衔接，下层 `IssueContextManager`
+        严禁将 `role='assistant'` 消息中的推测内容写入已确认业务条件。
+        """
+        from esp_agent.utils.text_clean import strip_think_tags
+
+        async with self._db.session() as db_sess:
+            stmt = (
+                select(AgentMessageORM)
+                .where(AgentMessageORM.session_id == session_pk)
+                .order_by(AgentMessageORM.id.desc())
+                .limit(max_messages + 1)
+            )
+            rows = list((await db_sess.execute(stmt)).scalars().all())
+
+        selected: list[dict[str, str]] = []
+        used_chars = 0
+        for row in rows:
+            if exclude_message_id is not None and row.id == exclude_message_id:
+                continue
+            if len(selected) >= max_messages:
+                break
+            cleaned = strip_think_tags(row.content)[:800]
+            if used_chars + len(cleaned) > max_total_chars and selected:
+                break
+            selected.append({"role": row.role, "content": cleaned})
+            used_chars += len(cleaned)
+
+        selected.reverse()
+        return selected
 
     async def reset_session(self, *, user_id: str, cornum: str, session_key: str) -> bool:
         """重置指定会话状态（兼容 `/agent/chat/reset`）."""

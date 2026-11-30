@@ -55,6 +55,28 @@ class BusinessConditions(BaseModel):
     extra: dict[str, Any] = Field(default_factory=dict, description="其他明示限定条件")
 
 
+class IssueContextSnapshot(BaseModel):
+    """持久化在 `t_agent_issue.context_json` 中的受控上下文结构.
+
+    严格遵循事实防污染原则：
+    - `conditions` 仅保存用户明示或网关透传确认的业务条件，绝不写入上一轮模型的猜测；
+    - `condition_sources` 记录每个已确认条件字段对应的来源 `turn_id`，支撑审计溯源与条件纠正覆盖；
+    - `pending_clarification_slot` 记录当事项处于 `awaiting_clarification` 时等待用户补充的槽位标识。
+    """
+
+    conditions: BusinessConditions = Field(default_factory=BusinessConditions)
+    condition_sources: dict[str, int] = Field(
+        default_factory=dict,
+        description="条件字段名 -> 确认该条件值的来源 turn_id",
+    )
+    last_target_object: str = Field(default="", description="该事项最近一次确认的核心操作对象")
+    last_action: str = Field(default="", description="该事项最近一次确认的具体业务动作")
+    pending_clarification_slot: str | None = Field(
+        default=None,
+        description="待补充的关键条件槽位（如 application_type / liability_type）",
+    )
+
+
 class PartExtraction(BaseModel):
     """单轮拆解出的独立子问题（Part）及其四要素提取结果."""
 
@@ -62,6 +84,10 @@ class PartExtraction(BaseModel):
     transition_kind: ContextTransitionKind = Field(
         default=ContextTransitionKind.NEW_ISSUE,
         description="上下文关联类型：新开事项/延续追问/补充条件/纠正前文",
+    )
+    target_issue_id: int | None = Field(
+        default=None,
+        description="当延续追问、补充或纠正历史事项时，显式指向的目标活跃事项 ID",
     )
     topic: str = Field(description="归属业务主题标识，如 temp_limit_adjust / bill_email_update")
     intent_code: str = Field(description="业务意图编码")
@@ -85,9 +111,17 @@ class PartExtraction(BaseModel):
         default=False,
         description="仅当缺失关键条件且会改变下一步操作路径时为 True",
     )
+    clarification_slot: str | None = Field(
+        default=None,
+        description="触发澄清时对应的缺失条件槽位名称",
+    )
     clarification_question: str | None = Field(
         default=None,
         description="需向用户发起的克制澄清反问话术",
+    )
+    user_uncertain: bool = Field(
+        default=False,
+        description="用户是否明示'不清楚/不知道'待澄清条件（为 True 时解除阻塞并分情况作答）",
     )
 
 

@@ -1,11 +1,17 @@
-"""一期 8 项核心质量指标计算器骨架（离线单环节 1~5 + 线上抽检 6~8）."""
+"""一期 8 项核心质量指标计算器（离线单环节 1~5 + 线上抽检 6~8）."""
 
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 
 from esp_agent.domain.enums import FailureRootCause
-from esp_agent.evaluation.schemas import FailureDistributionReport, MetricRatio
+from esp_agent.domain.schemas import UnderstandingResult
+from esp_agent.evaluation.schemas import (
+    FailureDistributionReport,
+    MetricRatio,
+    UnderstandingEvalSample,
+)
 
 
 class QualityMetricsCalculator:
@@ -27,6 +33,66 @@ class QualityMetricsCalculator:
             denominator=denominator,
             note=note,
         )
+
+    @classmethod
+    def evaluate_m1_understanding(
+        cls,
+        pairs: Sequence[tuple[UnderstandingEvalSample, UnderstandingResult]],
+    ) -> tuple[MetricRatio, list[str]]:
+        """指标 1：理解与澄清正确率.
+
+        口径：意图(topic/domain_route)、子问题拆分数量与核心对象、关键条件提取及“是否需澄清”
+        全部正确的轮数 ÷ 已标注测试轮数；返回 `(MetricRatio, 失败 sample_id 列表)`。
+        """
+        passed = 0
+        failed_ids: list[str] = []
+
+        for sample, pred in pairs:
+            if len(pred.parts) != len(sample.expected_parts):
+                failed_ids.append(sample.sample_id)
+                continue
+
+            all_parts_ok = True
+            for gold, actual in zip(sample.expected_parts, pred.parts, strict=True):
+                if (
+                    actual.topic != gold.topic
+                    or actual.target_object != gold.target_object
+                    or actual.domain_route != gold.domain_route
+                    or actual.needs_clarification != gold.needs_clarification
+                ):
+                    all_parts_ok = False
+                    break
+                if (
+                    gold.expected_user_role is not None
+                    and actual.known_conditions.user_role != gold.expected_user_role
+                ):
+                    all_parts_ok = False
+                    break
+                if (
+                    gold.expected_liability_type is not None
+                    and actual.known_conditions.liability_type != gold.expected_liability_type
+                ):
+                    all_parts_ok = False
+                    break
+                if (
+                    gold.expected_is_group is not None
+                    and actual.known_conditions.is_group_customer != gold.expected_is_group
+                ):
+                    all_parts_ok = False
+                    break
+
+            if all_parts_ok:
+                passed += 1
+            else:
+                failed_ids.append(sample.sample_id)
+
+        ratio = cls.build_ratio(
+            code="m1_understanding",
+            name="理解与澄清正确率",
+            numerator=passed,
+            denominator=len(pairs),
+        )
+        return ratio, failed_ids
 
     @classmethod
     def compute_issue_resolution_rate(

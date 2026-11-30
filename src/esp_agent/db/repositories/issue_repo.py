@@ -13,11 +13,8 @@ from sqlalchemy import select, update
 from esp_agent.db.engine import TDSQLDatabaseManager
 from esp_agent.db.models import AgentIssueORM
 from esp_agent.domain.enums import IssueLifecycle
+from esp_agent.domain.exceptions import OptimisticLockConflictError
 from esp_agent.utils.snowflake import SnowflakeGenerator
-
-
-class OptimisticLockConflictError(RuntimeError):
-    """咨询事项 `rev` 乐观锁版本冲突."""
 
 
 class IssueRepository:
@@ -74,10 +71,20 @@ class IssueRepository:
         expected_rev: int,
         lifecycle: IssueLifecycle,
         confirmed_context: dict[str, Any],
+        topic: str | None = None,
     ) -> int:
-        """按 `rev` 乐观锁更新事项状态与已确认条件（用户纠正或补充条件时调用）."""
+        """按 `rev` 乐观锁更新事项状态与已确认条件（用户纠正条件或对象时可同步更新 `topic`）."""
         now = self._now()
         new_rev = expected_rev + 1
+        values: dict[str, Any] = {
+            "lifecycle": lifecycle.value,
+            "context_json": confirmed_context,
+            "rev": new_rev,
+            "updated_at": now,
+        }
+        if topic:
+            values["topic"] = topic[:128]
+
         async with self._db.transaction() as tx:
             result = await tx.execute(
                 update(AgentIssueORM)
@@ -85,12 +92,7 @@ class IssueRepository:
                     AgentIssueORM.id == issue_id,
                     AgentIssueORM.rev == expected_rev,
                 )
-                .values(
-                    lifecycle=lifecycle.value,
-                    context_json=confirmed_context,
-                    rev=new_rev,
-                    updated_at=now,
-                )
+                .values(**values)
             )
             if result.rowcount == 0:
                 raise OptimisticLockConflictError(
