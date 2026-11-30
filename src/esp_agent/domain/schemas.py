@@ -6,12 +6,13 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
 from .enums import (
     CardLiabilityType,
+    CardStatus,
     ContextTransitionKind,
     DispatchChannel,
     EvidenceUsageRole,
@@ -300,9 +301,50 @@ class FeedbackSubmitRequest(BaseModel):
 
 
 class FeedbackSubmitResponse(BaseModel):
-    """评价提交响应体（点【未解决】且需查个案时可携带人工客服入口引导）."""
+    """评价提交响应体（点【未解决】时区分继续规则解答 `continue_qa` 与转人工查个案 `cs_handoff`）."""
 
     feedback_id: int
     version_no: int
+    next_action: Literal["none", "continue_qa", "cs_handoff"] = Field(default="none")
+    suggested_followup_query: str | None = Field(default=None)
     cs_handoff_guide: str | None = None
     recorded_at: datetime
+
+
+class CardCreateRequest(BaseModel):
+    """新建运营推荐题卡请求体（初始状态默认为 `candidate`）."""
+
+    display_question: str = Field(min_length=2, max_length=255)
+    topic: str = Field(min_length=1, max_length=128)
+    aliases: list[str] = Field(default_factory=list)
+    conditions: BusinessConditions = Field(default_factory=BusinessConditions)
+    source_refs: list[dict[str, Any]] = Field(default_factory=list)
+    enable_home: bool = Field(default=False)
+    enable_followup: bool = Field(default=True)
+    priority: int = Field(default=100)
+
+
+class CardStatusUpdateRequest(BaseModel):
+    """推荐题卡状态流转与复测记录更新请求体（带 `expected_rev` 乐观锁保护）."""
+
+    expected_rev: int = Field(ge=1)
+    target_status: CardStatus
+    source_refs: list[dict[str, Any]] | None = Field(default=None)
+    verification: dict[str, Any] | None = Field(
+        default=None,
+        description="标准问法 + 同义问法 + 1 个易混业务问法复测记录",
+    )
+
+
+class CardResponse(BaseModel):
+    """推荐题卡详情响应体."""
+
+    id: int
+    display_question: str
+    topic: str
+    status: CardStatus
+    enable_home: bool
+    enable_followup: bool
+    priority: int
+    rev: int
+

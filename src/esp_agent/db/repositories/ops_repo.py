@@ -1,10 +1,11 @@
-"""推荐运营题卡（`t_agent_card`）、推荐下发曝光（`t_agent_impression`）与双层反馈（`t_agent_feedback`）仓储骨架."""
+"""推荐运营题卡（`t_agent_card`）、推荐下发曝光（`t_agent_impression`）与双层反馈（`t_agent_feedback`）仓储."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from esp_agent.db.engine import TDSQLDatabaseManager
 from esp_agent.db.models import (
@@ -14,7 +15,14 @@ from esp_agent.db.models import (
     AgentSessionORM,
 )
 from esp_agent.domain.enums import CardStatus, FeedbackScope, ImpressionSurface
-from esp_agent.domain.schemas import FeedbackSubmitRequest, RecommendedItem
+from esp_agent.domain.exceptions import OptimisticLockConflictError
+from esp_agent.domain.schemas import (
+    CardCreateRequest,
+    CardStatusUpdateRequest,
+    FeedbackSubmitRequest,
+    RecommendedItem,
+)
+from esp_agent.ops.card_governance import CardVerificationSpec, validate_card_transition_and_gate
 from esp_agent.utils.snowflake import SnowflakeGenerator
 
 
@@ -29,8 +37,8 @@ class OpsRepository:
     def _now() -> datetime:
         return datetime.now(UTC).replace(tzinfo=None)
 
-    async def fetch_home_cards(self, *, limit: int = 4) -> list[AgentCardORM]:
-        """查询已上架（`published`）且开启首页展示位的通用推荐题卡."""
+    async def fetch_home_cards(self, *, limit: int = 12) -> list[AgentCardORM]:
+        """查询已上架（`published`）且开启首页展示位的推荐题卡（供角色兼容性进一步筛选）."""
         async with self._db.session() as db_sess:
             stmt = (
                 select(AgentCardORM)
@@ -42,6 +50,102 @@ class OpsRepository:
                 .limit(limit)
             )
             return list((await db_sess.execute(stmt)).scalars().all())
+
+    async def fetch_published_followup_cards(
+        self,
+        *,
+        topics: Sequence[str] = (),
+        limit: int = 15,
+    ) -> list[AgentCardORM]:
+        """查询已上架（`published`）且开启答后推荐展示位的运营题卡池."""
+        async with self._db.session() as db_sess:
+            stmt = select(AgentCardORM).where(
+                AgentCardORM.status == CardStatus.PUBLISHED.value,
+                AgentCardORM.enable_followup.is_(True),
+            )
+            if topics:
+                stmt = stmt.where(AgentCardORM.topic.in_(list(topics)))
+            stmt = stmt.order_by(AgentCardORM.priority.desc(), AgentCardORM.id.asc()).limit(limit)
+            return list((await db_sess.execute(stmt)).scalars().all())
+
+    async def create_card(self, req: CardCreateRequest) -> AgentCardORM:
+        """创建候选推荐题卡（初始状态强制为 `candidate`，版本号 `rev=1`）."""
+        now = self._now()
+        card = AgentCardORM(
+            id=self._id_gen.next_id(),
+            display_question=req.display_question,
+            topic=req.topic,
+            aliases_json=req.aliases,
+            conditions_json=req.conditions.model_dump(mode="json"),
+            source_refs_json=req.source_refs,
+            enable_home=req.enable_home,
+            enable_followup=req.enable_followup,
+            priority=req.priority,
+            status=CardStatus.CANDIDATE.value,
+            rev=1,
+            verification_json={},
+            created_at=now,
+            updated_at=now,
+        )
+        async with self._db.transaction() as tx:
+            tx.add(card)
+            await tx.flush()
+        return card
+
+    async def update_card_status_with_optimistic_lock(
+        self,
+        *,
+        card_id: int,
+        req: CardStatusUpdateRequest,
+    ) -> AgentCardORM:
+        """执行题卡上下架状态流转：强校验三问法复测门禁与 `rev` 乐观锁防并发覆盖."""
+        now = self._now()
+        async with self._db.transaction() as tx:
+            stmt = select(AgentCardORM).where(AgentCardORM.id == card_id).with_for_update()
+            card = (await tx.execute(stmt)).scalar_one_or_none()
+            if card is None:
+                raise KeyError(f"推荐题卡 {card_id} 不存在")
+            if card.rev != req.expected_rev:
+                raise OptimisticLockConflictError(
+                    f"推荐题卡 {card_id} 版本冲突 (expected_rev={req.expected_rev}, actual={card.rev})"
+                )
+
+            effective_refs = (
+                req.source_refs if req.source_refs is not None else card.source_refs_json
+            )
+            effective_ver_dict = (
+                req.verification if req.verification is not None else card.verification_json
+            )
+            ver_spec = CardVerificationSpec.model_validate(effective_ver_dict or {})
+
+            validate_card_transition_and_gate(
+                current_status=CardStatus(card.status),
+                target_status=req.target_status,
+                source_refs=effective_refs,
+                verification=ver_spec,
+            )
+
+            new_rev = req.expected_rev + 1
+            res = await tx.execute(
+                update(AgentCardORM)
+                .where(AgentCardORM.id == card_id, AgentCardORM.rev == req.expected_rev)
+                .values(
+                    status=req.target_status.value,
+                    source_refs_json=effective_refs,
+                    verification_json=ver_spec.model_dump(mode="json"),
+                    rev=new_rev,
+                    updated_at=now,
+                )
+            )
+            if res.rowcount == 0:
+                raise OptimisticLockConflictError(f"推荐题卡 {card_id} 乐观锁更新失败")
+
+            card.status = req.target_status.value
+            card.source_refs_json = effective_refs
+            card.verification_json = ver_spec.model_dump(mode="json")
+            card.rev = new_rev
+            card.updated_at = now
+            return card
 
     async def record_impressions(
         self,
@@ -113,7 +217,6 @@ class OpsRepository:
             if sess is None or sess.user_id != req.user_id:
                 raise PermissionError("目标会话不存在或无权提交评价")
 
-            # 幂等重放检查
             idem_stmt = select(AgentFeedbackORM).where(
                 AgentFeedbackORM.session_id == sess.id,
                 AgentFeedbackORM.idempotency_key == req.idempotency_key,
@@ -122,7 +225,6 @@ class OpsRepository:
             if existing is not None:
                 return existing
 
-            # 计算下一评价版本号 version_no
             max_ver_stmt = select(func.max(AgentFeedbackORM.version_no)).where(
                 AgentFeedbackORM.session_id == sess.id,
                 AgentFeedbackORM.scope == req.scope.value,

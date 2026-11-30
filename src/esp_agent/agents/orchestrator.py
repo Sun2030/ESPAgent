@@ -57,6 +57,7 @@ from esp_agent.sse.protocol import (
     make_recommendations_frame,
     make_session_frame,
 )
+from esp_agent.ops import RecommendationFilterEngine
 from esp_agent.understanding import IssueContextManager, UnderstandingNormalizer
 from esp_agent.utils.text_clean import compute_request_hash, strip_manual_section_numbers
 from esp_agent.verification import (
@@ -98,6 +99,7 @@ class CustomerServiceOrchestrator:
         self._understanding_normalizer = UnderstandingNormalizer()
         self._issue_context_mgr = IssueContextManager(issue_repo)
         self._rule_verifier = LayeredRuleVerifier()
+        self._rec_filter = RecommendationFilterEngine()
         self._gen_verify_pipeline = GenerationVerificationPipeline(
             agent_port=AgentScopeExecutionAdapter(agent_factory),
             retriever=dual_retriever,
@@ -372,6 +374,7 @@ class CustomerServiceOrchestrator:
                 req=req,
                 parts=understanding.parts,
                 decisions=decisions,
+                dialogue_window=dialogue_window,
             )
             if recommendations:
                 yield make_recommendations_frame(items=recommendations)
@@ -586,36 +589,61 @@ class CustomerServiceOrchestrator:
         req: ChatRequest,
         parts: list[PartExtraction],
         decisions: list[PartRetrievalDecision],
+        dialogue_window: list[dict[str, str]] | None = None,
     ) -> list[RecommendedItem]:
-        """生成并登记答后动态追问推荐骨架."""
+        """结合已上架运营题卡池与动态候选，经四类禁推过滤后登记曝光；无合适题目时返回空列表."""
         try:
-            recommender = self._agents.create_followup_recommender_agent()
-            payload = json.dumps(
-                {
-                    "answered_query": req.query,
-                    "topics": [p.topic for p in parts],
-                    "known_conditions": [p.known_conditions.model_dump(mode="json") for p in parts],
-                    "available_evidence_titles": [
-                        ev.title for d in decisions for ev in d.adopted_evidences if ev.title
-                    ],
-                },
-                ensure_ascii=False,
+            prior_user_queries = [
+                m["content"]
+                for m in (dialogue_window or [])
+                if m.get("role") == "user" and m.get("content")
+            ]
+            answered_queries = [*prior_user_queries, req.query]
+            active_topics = list(dict.fromkeys(p.topic for p in parts if p.topic))
+
+            published_cards = await self._ops_repo.fetch_published_followup_cards(
+                topics=active_topics,
+                limit=10,
             )
-            msg = await recommender.reply(
-                inputs=UserMsg(name="followup_ctx", content=payload),
-                structured_schema=_FollowupCandidateList,
+
+            llm_questions: list[str] = []
+            try:
+                recommender = self._agents.create_followup_recommender_agent()
+                payload = json.dumps(
+                    {
+                        "answered_queries": answered_queries,
+                        "topics": active_topics,
+                        "known_conditions": [
+                            p.known_conditions.model_dump(mode="json") for p in parts
+                        ],
+                        "available_evidence_titles": [
+                            ev.title
+                            for d in decisions
+                            for ev in d.adopted_evidences
+                            if ev.title
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+                msg = await recommender.reply(
+                    inputs=UserMsg(name="followup_ctx", content=payload),
+                    structured_schema=_FollowupCandidateList,
+                )
+                if msg.structured_output:
+                    parsed = _FollowupCandidateList.model_validate(msg.structured_output)
+                    llm_questions = parsed.questions
+            except Exception as llm_exc:
+                logger.warning("动态追问模型生成降级至纯运营题卡池筛选: %s", llm_exc)
+
+            filtered = self._rec_filter.select_and_filter_followups(
+                answered_queries=answered_queries,
+                current_parts=parts,
+                decisions=decisions,
+                published_followup_cards=published_cards,
+                llm_dynamic_questions=llm_questions,
+                max_items=3,
             )
-            parsed = (
-                _FollowupCandidateList.model_validate(msg.structured_output)
-                if msg.structured_output
-                else _FollowupCandidateList()
-            )
-            clean_questions = [
-                q.strip()
-                for q in parsed.questions
-                if q.strip() and q.strip() != req.query.strip()
-            ][:3]
-            if not clean_questions:
+            if not filtered:
                 return []
 
             return await self._ops_repo.record_impressions(
@@ -623,8 +651,8 @@ class CustomerServiceOrchestrator:
                 turn_id=turn_id,
                 surface=ImpressionSurface.FOLLOWUP,
                 request_token=f"turn_{turn_id}_followup",
-                items=[(None, q, {"topics": [p.topic for p in parts]}) for q in clean_questions],
+                items=[(cand.card_id, cand.display_text, cand.basis) for cand in filtered],
             )
         except Exception as exc:
-            logger.warning("答后推荐生成跳过: turn_id=%s err=%s", turn_id, exc)
+            logger.warning("答后推荐过滤登记跳过: turn_id=%s err=%s", turn_id, exc)
             return []
