@@ -64,6 +64,8 @@ class AgentFactory:
         self,
         *,
         user_raw_query: str,
+        target_object: str = "",
+        evidence_corpus: str = "",
         enable_agentic_search_tools: bool = False,
     ) -> Agent:
         """构建「服务端缓冲流式生成」智能体（内置同步规则预检中间件）."""
@@ -77,7 +79,11 @@ class AgentFactory:
             toolkit=toolkit,
             middlewares=[
                 ThinkTagCleanMiddleware(),
-                BufferedDraftPrecheckMiddleware(user_raw_query=user_raw_query),
+                BufferedDraftPrecheckMiddleware(
+                    user_raw_query=user_raw_query,
+                    target_object=target_object,
+                    evidence_corpus=evidence_corpus,
+                ),
             ],
             context_config=self._default_context_cfg,
             react_config=ReActConfig(max_iters=6 if enable_agentic_search_tools else 2),

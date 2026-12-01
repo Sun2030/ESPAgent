@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 
 from esp_agent.api.deps import ServiceContainer, get_container
-from esp_agent.db.repositories import SessionPermissionError
+from esp_agent.domain.exceptions import SessionPermissionError, TurnExecutionError
 from esp_agent.domain.schemas import ChatRequest, ChatSyncResponse, SessionResetRequest
 
 router = APIRouter(prefix="/agent/chat", tags=["chat"])
@@ -41,11 +41,15 @@ async def chat_sync_endpoint(
     req: ChatRequest,
     container: ServiceContainer = Depends(get_container),
 ) -> ChatSyncResponse:
-    """同步多轮对话入口."""
+    """同步多轮对话入口（精确映射越权 403、幂等冲突 409、服务内部异常 500）."""
     try:
         return await container.orchestrator.execute_sync(req)
+    except TurnExecutionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+        ) from exc
 
 
 @router.post("/reset")

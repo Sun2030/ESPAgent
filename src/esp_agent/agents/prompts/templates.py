@@ -14,6 +14,7 @@ UNDERSTANDING_SYSTEM_PROMPT = """你是商务卡企业服务平台智能客服�
      * `approval_flow_config`：复核与二级复核流程设置、我的业务复核
      * `card_query_and_status`：员工与卡片查询、卡片有哪些状态、导出卡片信息
      * `card_cancel`：商务卡注销经办与复核
+     * `card_apply`：新办商务卡/员工办卡申请流程与条件
      * `apply_progress_query`：办卡申请进度或业务复核进度查询
      * `points_query`：公司积分与快到期积分查询
      * `bill_detail_query`：已出账单明细交易查询与导出

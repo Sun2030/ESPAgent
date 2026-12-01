@@ -79,8 +79,23 @@ class AgentScopeExecutionAdapter:
         from agentscope.event import TextBlockDeltaEvent
         from agentscope.message import Msg, UserMsg
 
+        target_obj = ""
+        ev_corpus_parts: list[str] = []
+        try:
+            parsed = json.loads(prompt_payload)
+            parts_list = parsed.get("parts") or []
+            if parts_list and isinstance(parts_list[0], dict):
+                target_obj = str(parts_list[0].get("target_object") or "")
+            for dec in parsed.get("retrieval_decisions") or []:
+                for ev in dec.get("adopted_evidences") or []:
+                    ev_corpus_parts.append(f"{ev.get('title', '')}\n{ev.get('snippet', '')}")
+        except Exception:
+            pass
+
         draft_agent = self._factory.create_answer_draft_agent(  # type: ignore[attr-defined]
-            user_raw_query=user_raw_query
+            user_raw_query=user_raw_query,
+            target_object=target_obj,
+            evidence_corpus="\n".join(ev_corpus_parts),
         )
         chunks: list[str] = []
         final_msg: Msg | None = None
@@ -123,6 +138,7 @@ class BufferedGenerationResult:
     attempts_used: int
     llm_verifier_calls: int
     repair_history: list[str] = field(default_factory=list)
+    final_decisions: list[PartRetrievalDecision] = field(default_factory=list)
 
 
 ExtraSearchLogger = Callable[[int, PartRetrievalExecution, int], Awaitable[None]]
@@ -281,7 +297,10 @@ class GenerationVerificationPipeline:
 
             # 校验通过 -> 经最终出站安全净水器核验后放行
             if verdict.passed or verdict.action == RepairAction.PASS:
-                clean_final, safe_ok = self._rules.sanitize_and_verify_outbound_text(candidate_text)
+                clean_final, safe_ok = self._rules.sanitize_and_verify_outbound_text(
+                    candidate_text,
+                    user_raw_query=user_raw_query,
+                )
                 if safe_ok:
                     strategy = (
                         working_decisions[0].strategy_id
@@ -295,6 +314,7 @@ class GenerationVerificationPipeline:
                         attempts_used=attempt + 1,
                         llm_verifier_calls=llm_verifier_calls,
                         repair_history=repair_history,
+                        final_decisions=working_decisions,
                     )
                 verdict = VerificationVerdict(
                     passed=False,
@@ -363,7 +383,10 @@ class GenerationVerificationPipeline:
                 decisions=working_decisions,
                 cs_handoff_guide=self._cs_handoff_guide,
             )
-            clean_deg, ok = self._rules.sanitize_and_verify_outbound_text(degraded_raw)
+            clean_deg, ok = self._rules.sanitize_and_verify_outbound_text(
+                degraded_raw,
+                user_raw_query=user_raw_query,
+            )
             if ok:
                 return BufferedGenerationResult(
                     final_answer=clean_deg,
@@ -372,9 +395,13 @@ class GenerationVerificationPipeline:
                     attempts_used=len(repair_history),
                     llm_verifier_calls=llm_verifier_calls,
                     repair_history=repair_history,
+                    final_decisions=working_decisions,
                 )
 
-        handoff_clean, _ = self._rules.sanitize_and_verify_outbound_text(self._cs_handoff_guide)
+        handoff_clean, _ = self._rules.sanitize_and_verify_outbound_text(
+            self._cs_handoff_guide,
+            user_raw_query=user_raw_query,
+        )
         return BufferedGenerationResult(
             final_answer=handoff_clean or self._cs_handoff_guide,
             reply_kind=ReplyKind.CS_HANDOFF,
@@ -382,6 +409,7 @@ class GenerationVerificationPipeline:
             attempts_used=len(repair_history),
             llm_verifier_calls=llm_verifier_calls,
             repair_history=repair_history,
+            final_decisions=working_decisions,
         )
 
     @staticmethod

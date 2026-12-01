@@ -22,9 +22,12 @@ from esp_agent.domain.schemas import (
     VerificationVerdict,
 )
 from esp_agent.understanding.taxonomy import TOPIC_REGISTRY, match_topic_spec
-from esp_agent.utils.text_clean import strip_manual_section_numbers, strip_think_tags
+from esp_agent.utils.text_clean import (
+    has_manual_section_leak,
+    strip_manual_section_numbers,
+    strip_think_tags,
+)
 
-_SECTION_LEAK_RE = re.compile(r"第?\s*\d+(?:\.\d+)+\s*(?:章节|节)")
 # 截图中典型静态配图/手册示例数字：固定额度 10,000 元、使用率 0%
 _STATIC_MANUAL_EXAMPLE_RE = re.compile(
     r"(?:固定额度为?\s*10[,，]?000\s*元|(?:当前)?额度使用率\s*0%|如\s*B\s*公司作为出账主体)"
@@ -151,7 +154,7 @@ class LayeredRuleVerifier:
         evidence_corpus = "\n".join(f"{ev.title}\n{ev.snippet}" for ev in adopted_evidences)
 
         # 1. 手册章节号外露检查
-        if _SECTION_LEAK_RE.search(draft_text):
+        if has_manual_section_leak(draft_text):
             violations.append("leaked_manual_section_number")
 
         # 2. 代查具体账户数值或代办提交越界检查
@@ -213,6 +216,21 @@ class LayeredRuleVerifier:
                 violations.append(
                     f"incomplete_multi_part_coverage:{','.join(dict.fromkeys(missing_objs))}"
                 )
+
+        # 9. 检索接口异常降级时严禁解释为“不支持该业务”（方案 3.3 末行红线）
+        is_rag_degraded = any(
+            d.strategy_id in ("v1_single_track_degraded_compose", "v1_rag_degraded_handoff")
+            for d in decisions
+        )
+        if is_rag_degraded:
+            for unsupported_phrase in ("不支持该业务", "暂不支持", "无法办理该业务", "不能办理该业务"):
+                if (
+                    unsupported_phrase in draft_text
+                    and f"非{unsupported_phrase}" not in draft_text
+                    and unsupported_phrase not in evidence_corpus
+                ):
+                    violations.append("rag_error_misinterpreted_as_unsupported")
+                    break
 
         if not violations:
             return RuleCheckReport(passed=True, recommended_action=RepairAction.PASS)
@@ -295,6 +313,10 @@ class LayeredRuleVerifier:
                 instructions.append("【隐藏章节号】删除正文中所有“第X.Y节/详见X.Y章节”字样。")
             elif v == "prohibited_account_fact_assertion":
                 instructions.append("【服务边界】不得声称已查询客户账户余额或已代为提交办理，请改为平台自助操作路径指引。")
+            elif v == "rag_error_misinterpreted_as_unsupported":
+                instructions.append(
+                    "【严禁误报不支持】知识源暂时异常不等同于不支持该业务，请删除“不支持/无法办理”定论，仅陈述已确认依据并引导联系人工客服核实。"
+                )
 
         return RepairAction.PARTIAL_REWRITE, " ".join(instructions)
 
@@ -329,14 +351,25 @@ class LayeredRuleVerifier:
         return False
 
     @staticmethod
-    def sanitize_and_verify_outbound_text(text: str) -> tuple[str, bool]:
+    def sanitize_and_verify_outbound_text(
+        text: str,
+        *,
+        user_raw_query: str = "",
+    ) -> tuple[str, bool]:
         """对直出答复、澄清反问、有限答复与客服指引执行统一出站净化与安全终检."""
         cleaned = strip_manual_section_numbers(strip_think_tags(text)).strip()
         if not cleaned:
             return "", False
         if any(claim in cleaned for claim in _PROHIBITED_PROXY_CLAIMS):
             return cleaned, False
-        if _SECTION_LEAK_RE.search(cleaned):
+        if has_manual_section_leak(cleaned):
+            return cleaned, False
+        norm_query = user_raw_query.replace(",", "").replace("，", "")
+        if _STATIC_MANUAL_EXAMPLE_RE.search(cleaned) and "10000" not in norm_query:
+            return cleaned, False
+        if any(phrase in cleaned for phrase in _SPECULATIVE_PHRASES):
+            return cleaned, False
+        if not _check_approval_premise_proximity(cleaned):
             return cleaned, False
         return cleaned, True
 
@@ -356,11 +389,14 @@ class LayeredRuleVerifier:
             header = f"**关于「{part.target_object}」**：" if part and len(decisions) > 1 else ""
             if d.adopted_evidences:
                 top_snippet = strip_manual_section_numbers(d.adopted_evidences[0].snippet)
-                # 剔除可能附带的静态示例句子
+                # 剔除静态示例、推测套话或缺失审批前提的孤立实时生效断言句
                 safe_sentences = [
                     s.strip()
                     for s in re.split(r"[。\n]+", top_snippet)
-                    if s.strip() and not _STATIC_MANUAL_EXAMPLE_RE.search(s)
+                    if s.strip()
+                    and not _STATIC_MANUAL_EXAMPLE_RE.search(s)
+                    and not any(p in s for p in _SPECULATIVE_PHRASES)
+                    and _check_approval_premise_proximity(s)
                 ]
                 summary = "。".join(safe_sentences[:3])
                 if summary and not summary.endswith("。"):

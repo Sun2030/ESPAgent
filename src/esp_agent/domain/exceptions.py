@@ -21,3 +21,13 @@ class StaleWorkerTokenError(RuntimeError):
 
 class CardPublishGateError(ValueError):
     """推荐题卡未满足上架门禁条件（缺少知识依据或未通过三类问法核验）."""
+
+
+class TurnExecutionError(RuntimeError):
+    """轮次执行或同步聚合错误（携带标准错误码与 HTTP 状态码映射）."""
+
+    def __init__(self, code: str, message: str, status_code: int = 500) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.message = message
+        self.status_code = status_code

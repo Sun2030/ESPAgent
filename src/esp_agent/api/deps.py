@@ -6,20 +6,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException, Request, status
 
-from esp_agent.agents import AgentFactory, CustomerServiceOrchestrator, InternalModelFactory
 from esp_agent.config import Settings
-from esp_agent.db import TDSQLDatabaseManager
-from esp_agent.db.repositories import (
-    IssueRepository,
-    OpsRepository,
-    TraceRepository,
-    TurnRepository,
-)
-from esp_agent.rag import DualTrackRetriever, KPlusRAGClient
 from esp_agent.utils.snowflake import SnowflakeGenerator
+
+if TYPE_CHECKING:
+    from esp_agent.agents import AgentFactory, CustomerServiceOrchestrator, InternalModelFactory
+    from esp_agent.db import TDSQLDatabaseManager
+    from esp_agent.db.repositories import (
+        IssueRepository,
+        OpsRepository,
+        TraceRepository,
+        TurnRepository,
+    )
+    from esp_agent.rag import DualTrackRetriever, KPlusRAGClient
 
 
 @dataclass
@@ -28,19 +31,29 @@ class ServiceContainer:
 
     settings: Settings
     id_gen: SnowflakeGenerator
-    db: TDSQLDatabaseManager
-    rag_client: KPlusRAGClient
-    dual_retriever: DualTrackRetriever
-    model_factory: InternalModelFactory
-    agent_factory: AgentFactory
-    turn_repo: TurnRepository
-    issue_repo: IssueRepository
-    trace_repo: TraceRepository
-    ops_repo: OpsRepository
-    orchestrator: CustomerServiceOrchestrator
+    db: TDSQLDatabaseManager | Any
+    rag_client: KPlusRAGClient | Any
+    dual_retriever: DualTrackRetriever | Any
+    model_factory: InternalModelFactory | Any
+    agent_factory: AgentFactory | Any
+    turn_repo: TurnRepository | Any
+    issue_repo: IssueRepository | Any
+    trace_repo: TraceRepository | Any
+    ops_repo: OpsRepository | Any
+    orchestrator: CustomerServiceOrchestrator | Any
 
     @classmethod
     def build(cls, settings: Settings) -> ServiceContainer:
+        from esp_agent.agents import AgentFactory, CustomerServiceOrchestrator, InternalModelFactory
+        from esp_agent.db import TDSQLDatabaseManager
+        from esp_agent.db.repositories import (
+            IssueRepository,
+            OpsRepository,
+            TraceRepository,
+            TurnRepository,
+        )
+        from esp_agent.rag import DualTrackRetriever, KPlusRAGClient
+
         id_gen = SnowflakeGenerator(
             datacenter_id=settings.snowflake_datacenter_id,
             worker_id=settings.snowflake_worker_id,
@@ -81,8 +94,10 @@ class ServiceContainer:
         )
 
     async def aclose(self) -> None:
-        await self.rag_client.close()
-        await self.db.close()
+        if self.rag_client is not None and hasattr(self.rag_client, "close"):
+            await self.rag_client.close()
+        if self.db is not None and hasattr(self.db, "close"):
+            await self.db.close()
 
 
 def get_container(request: Request) -> ServiceContainer:

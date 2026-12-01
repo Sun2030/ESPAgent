@@ -1,13 +1,13 @@
-"""商务卡智能客服一期主链路编排器骨架（基于 AgentScope 2.0 驱动）.
+"""商务卡智能客服一期主链路编排器（基于 AgentScope 2.0 驱动）.
 
-完整串联《商务卡智能客服一期改造技术方案》第三章核心流程：
-1. 幂等受理并立即推送阶段进度（`accepted`）
-2. 识别咨询事项、拆分子问题、提取四要素与克制澄清（`understanding`）
-3. 按子问题双路并行检索标准问答库 + 用户操作手册，执行快慢分流（`retrieving`）
-   - 标准问答完整覆盖且条件匹配 -> 快通道直出（省去模型生成与全文复审）
-   - 需组合知识或仅手册覆盖 -> 常规通道服务端缓冲流式生成（`generating`）
-4. 发送前分层校验（规则优先 + 按需模型复核）与靶向修复收敛（`verifying`）
-5. TDSQL 短事务原子发布（`published`） + SSE 整轮下发正式答复与答后追问推荐
+完整串联《商务卡智能客服一期改造技术方案》第三章与第四章核心流程：
+1. 幂等受理并立即推送阶段进度（`accepted`），断线重连完整重放正式答复、`issue_ids` 与答后推荐；
+2. 识别咨询事项、拆分子问题、提取四要素与克制澄清（`understanding`）；
+3. 按子问题双路并行检索标准问答库 + 用户操作手册，执行快慢分流（`retrieving`）：
+   - 标准问答完整覆盖且条件匹配并通过出站安全核验 -> 快通道直出（省去模型生成与全文复审）；
+   - 需组合知识或仅手册覆盖 -> 常规通道服务端缓冲流式生成（`generating`）；
+4. 发送前分层校验（规则优先 + 按需模型复核）与靶向修复收敛（`verifying`）；
+5. 最终采纳/补充/冲突证据与子问题结果码落库 + TDSQL 短事务原子发布（`published`） + SSE 整轮下发。
 """
 
 from __future__ import annotations
@@ -15,28 +15,21 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncGenerator
+from typing import TYPE_CHECKING, Any
 
-from agentscope.message import UserMsg
 from pydantic import BaseModel, Field
 
-from esp_agent.agents.registry import AgentFactory
 from esp_agent.config import Settings
-from esp_agent.db.repositories import (
-    IssueRepository,
-    OpsRepository,
-    RequestIdempotencyConflictError,
-    SessionPermissionError,
-    TraceRepository,
-    TurnRepository,
-)
 from esp_agent.domain.enums import (
-    ContextTransitionKind,
     DispatchChannel,
     ImpressionSurface,
-    IssueLifecycle,
-    RepairAction,
     ReplyKind,
     TurnState,
+)
+from esp_agent.domain.exceptions import (
+    RequestIdempotencyConflictError,
+    SessionPermissionError,
+    TurnExecutionError,
 )
 from esp_agent.domain.schemas import (
     ChatRequest,
@@ -45,9 +38,13 @@ from esp_agent.domain.schemas import (
     PartRetrievalDecision,
     RecommendedItem,
     UnderstandingResult,
-    VerificationVerdict,
 )
-from esp_agent.rag.dual_retriever import DualTrackRetriever, PartRetrievalExecution
+from esp_agent.ops import RecommendationFilterEngine
+from esp_agent.rag.dual_retriever import (
+    DualTrackRetriever,
+    PartRetrievalExecution,
+    SearchRoundRecord,
+)
 from esp_agent.sse.protocol import (
     SSEFrame,
     make_end_frame,
@@ -57,14 +54,23 @@ from esp_agent.sse.protocol import (
     make_recommendations_frame,
     make_session_frame,
 )
-from esp_agent.ops import RecommendationFilterEngine
 from esp_agent.understanding import IssueContextManager, UnderstandingNormalizer
 from esp_agent.utils.text_clean import compute_request_hash, strip_manual_section_numbers
 from esp_agent.verification import (
     AgentScopeExecutionAdapter,
+    DraftAndVerifyAgentPort,
     GenerationVerificationPipeline,
     LayeredRuleVerifier,
 )
+
+if TYPE_CHECKING:
+    from esp_agent.agents.registry import AgentFactory
+    from esp_agent.db.repositories import (
+        IssueRepository,
+        OpsRepository,
+        TraceRepository,
+        TurnRepository,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +81,14 @@ class _FollowupCandidateList(BaseModel):
     questions: list[str] = Field(default_factory=list, max_length=3)
 
 
+_ERROR_CODE_TO_HTTP_STATUS: dict[str, int] = {
+    "SESSION_FORBIDDEN": 403,
+    "IDEMPOTENCY_CONFLICT": 409,
+    "TURN_IN_PROGRESS": 409,
+    "INTERNAL_TURN_ERROR": 500,
+}
+
+
 class CustomerServiceOrchestrator:
     """一期智能客服主链路编排器（外部 I/O 与数据库短事务严格解耦）."""
 
@@ -82,12 +96,13 @@ class CustomerServiceOrchestrator:
         self,
         *,
         settings: Settings,
-        agent_factory: AgentFactory,
+        agent_factory: AgentFactory | Any,
         dual_retriever: DualTrackRetriever,
-        turn_repo: TurnRepository,
-        issue_repo: IssueRepository,
-        trace_repo: TraceRepository,
-        ops_repo: OpsRepository,
+        turn_repo: TurnRepository | Any,
+        issue_repo: IssueRepository | Any,
+        trace_repo: TraceRepository | Any,
+        ops_repo: OpsRepository | Any,
+        agent_port: DraftAndVerifyAgentPort | None = None,
     ) -> None:
         self._settings = settings
         self._agents = agent_factory
@@ -101,7 +116,7 @@ class CustomerServiceOrchestrator:
         self._rule_verifier = LayeredRuleVerifier()
         self._rec_filter = RecommendationFilterEngine()
         self._gen_verify_pipeline = GenerationVerificationPipeline(
-            agent_port=AgentScopeExecutionAdapter(agent_factory),
+            agent_port=agent_port or AgentScopeExecutionAdapter(agent_factory),
             retriever=dual_retriever,
             rule_verifier=self._rule_verifier,
             max_repair_rounds=settings.max_repair_rounds,
@@ -146,8 +161,9 @@ class CustomerServiceOrchestrator:
             replayed=intake.is_replayed,
         )
 
-        # 同号同内容断线重发：直接回放已提交正式答复
+        # 同号同内容断线重发：完整回放已提交答复、关联事项与答后追问推荐（方案 3.4 / 4.2）
         if intake.is_replayed:
+            current_state = TurnState(intake.turn.state)
             if intake.replayed_answer is not None:
                 reply_kind = ReplyKind(
                     intake.turn.reply_kind or ReplyKind.COMPOSED_ANSWER.value
@@ -156,16 +172,25 @@ class CustomerServiceOrchestrator:
                     turn_id=turn_id,
                     reply_kind=reply_kind,
                     content=intake.replayed_answer,
+                    issue_ids=intake.replayed_issue_ids,
+                )
+                if intake.replayed_recommendations:
+                    yield make_recommendations_frame(items=intake.replayed_recommendations)
+            else:
+                yield make_progress_frame(
+                    state=current_state,
+                    display_text="该请求正在处理中，请稍候...",
                 )
             yield make_end_frame(
                 session_id=session_key,
                 turn_id=turn_id,
-                state=TurnState(intake.turn.state),
+                state=current_state,
             )
             return
 
         assert intake.worker_token is not None
         worker_token = intake.worker_token
+        part_rows: list[Any] = []
 
         try:
             # --- 阶段 1：意图理解、事项识别、子问题拆解与克制澄清 ---
@@ -219,7 +244,8 @@ class CustomerServiceOrchestrator:
                     for p in clarify_parts
                 )
                 clarify_text, ok = self._rule_verifier.sanitize_and_verify_outbound_text(
-                    raw_clarify
+                    raw_clarify,
+                    user_raw_query=req.query,
                 )
                 if not ok:
                     raise RuntimeError("CLARIFICATION_OUTBOUND_VERIFY_FAILED")
@@ -257,36 +283,46 @@ class CustomerServiceOrchestrator:
             )
 
             part_row_by_seq = {row.seq: row for row in part_rows}
-            part_result_updates: dict[int, str] = {}
             decisions: list[PartRetrievalDecision] = []
             exec_traces: dict[int, PartRetrievalExecution] = {}
 
             for part in executable_parts:
                 exec_trace = await self._retriever.retrieve_and_adjudicate(part)
                 exec_traces[part.seq] = exec_trace
-                decision = exec_trace.decision
-                decisions.append(decision)
-
-                part_db_id = part_row_by_seq[part.seq].id
-                part_result_updates[part_db_id] = decision.channel.value
-
-                total_rounds = len(exec_trace.rounds)
-                for rnd in exec_trace.rounds:
-                    await self._persist_search_round(
-                        part_db_id=part_db_id,
-                        rnd=rnd,
-                        decision=decision,
-                        is_final_round=(rnd.round_no == total_rounds),
-                    )
+                decisions.append(exec_trace.decision)
 
             # --- 阶段 3：直出快通道 vs 服务端缓冲生成 + 分层校验与靶向修复闭环 ---
-            if (
-                len(decisions) == 1
-                and decisions[0].channel == DispatchChannel.FAST_DIRECT_QA
-                and decisions[0].direct_standard_answer
+            fast_direct_answer: str | None = None
+            if decisions and all(
+                d.channel == DispatchChannel.FAST_DIRECT_QA and bool(d.direct_standard_answer)
+                for d in decisions
             ):
-                base_answer = strip_manual_section_numbers(decisions[0].direct_standard_answer)
-                final_answer = self._append_partial_clarifications(base_answer, clarify_parts)
+                part_by_seq = {p.seq: p for p in executable_parts}
+                rendered_blocks: list[str] = []
+                all_fast_clean = True
+                for d in decisions:
+                    raw_std = d.direct_standard_answer or ""
+                    clean_std, std_ok = self._rule_verifier.sanitize_and_verify_outbound_text(
+                        raw_std,
+                        user_raw_query=req.query,
+                    )
+                    if not std_ok:
+                        all_fast_clean = False
+                        break
+                    if len(decisions) > 1 and d.part_seq in part_by_seq:
+                        rendered_blocks.append(
+                            f"**{d.part_seq}. 关于「{part_by_seq[d.part_seq].target_object}」**\n{clean_std}"
+                        )
+                    else:
+                        rendered_blocks.append(clean_std)
+                if all_fast_clean:
+                    fast_direct_answer = "\n\n".join(rendered_blocks)
+
+            effective_decisions = decisions
+            if fast_direct_answer is not None:
+                final_answer = self._append_partial_clarifications(
+                    fast_direct_answer, clarify_parts
+                )
                 final_reply_kind = (
                     ReplyKind.DIRECT_QA if not clarify_parts else ReplyKind.COMPOSED_ANSWER
                 )
@@ -313,20 +349,6 @@ class CustomerServiceOrchestrator:
                         new_state=TurnState.VERIFYING,
                     )
 
-                async def _on_repair_extra_search(
-                    part_seq: int,
-                    trace: PartRetrievalExecution,
-                    round_no: int,
-                ) -> None:
-                    part_db_id = part_row_by_seq[part_seq].id
-                    target_rnd = next(r for r in trace.rounds if r.round_no == round_no)
-                    await self._persist_search_round(
-                        part_db_id=part_db_id,
-                        rnd=target_rnd,
-                        decision=trace.decision,
-                        is_final_round=True,
-                    )
-
                 buffered_out = await self._gen_verify_pipeline.run_buffered_loop(
                     user_raw_query=req.query,
                     executable_parts=executable_parts,
@@ -334,20 +356,42 @@ class CustomerServiceOrchestrator:
                     decisions=decisions,
                     exec_traces=exec_traces,
                     on_verifying_stage=_on_enter_verifying,
-                    on_extra_search=_on_repair_extra_search,
                 )
+                if buffered_out.final_decisions:
+                    effective_decisions = buffered_out.final_decisions
                 final_answer = self._append_partial_clarifications(
                     buffered_out.final_answer, clarify_parts
                 )
                 final_reply_kind = buffered_out.reply_kind
                 final_strategy = buffered_out.strategy_id
 
-            # 所有出口（直出、常规组合、有限答复、客服指引）发布前统一经安全终检；连兜底都失败时记为技术失败
+            # 所有出口统一经出站安全终检；连兜底都失败时记为技术失败
             final_answer, outbound_ok = self._rule_verifier.sanitize_and_verify_outbound_text(
-                final_answer
+                final_answer,
+                user_raw_query=req.query,
             )
             if not outbound_ok:
                 raise RuntimeError("OUTBOUND_FINAL_VERIFY_FAILED")
+
+            # 统一落库最终检索轮次与采纳/补充/冲突证据（仅最终轮保存核心依据，不归档中间打回产物）
+            decision_by_seq = {d.part_seq: d for d in effective_decisions}
+            part_result_updates: dict[int, str] = {}
+            for part in executable_parts:
+                part_db_id = part_row_by_seq[part.seq].id
+                final_dec = decision_by_seq[part.seq]
+                trace = exec_traces[part.seq]
+                total_rounds = len(trace.rounds)
+                for rnd in trace.rounds:
+                    await self._persist_search_round(
+                        part_db_id=part_db_id,
+                        rnd=rnd,
+                        decision=final_dec,
+                        is_final_round=(rnd.round_no == total_rounds),
+                    )
+                part_result_updates[part_db_id] = self._resolve_part_result_code(
+                    decision=final_dec,
+                    turn_reply_kind=final_reply_kind,
+                )
 
             await self._trace_repo.update_part_result_codes(part_result_updates)
 
@@ -373,7 +417,7 @@ class CustomerServiceOrchestrator:
                 turn_id=turn_id,
                 req=req,
                 parts=understanding.parts,
-                decisions=decisions,
+                decisions=effective_decisions,
                 dialogue_window=dialogue_window,
             )
             if recommendations:
@@ -387,6 +431,17 @@ class CustomerServiceOrchestrator:
 
         except Exception as exc:
             logger.exception("轮次执行异常: turn_id=%s err=%s", turn_id, exc)
+            if part_rows:
+                try:
+                    await self._trace_repo.update_part_result_codes(
+                        {
+                            row.id: "error"
+                            for row in part_rows
+                            if getattr(row, "result_code", "") != "clarify"
+                        }
+                    )
+                except Exception:
+                    pass
             await self._turn_repo.mark_turn_failed(
                 turn_id=turn_id,
                 worker_token=worker_token,
@@ -399,12 +454,13 @@ class CustomerServiceOrchestrator:
             )
 
     async def execute_sync(self, req: ChatRequest) -> ChatSyncResponse:
-        """同步对话入口（消费 `stream_turn` 聚合为完整 JSON 响应）."""
+        """同步对话入口（消费 `stream_turn` 聚合为完整 JSON 响应，保留精确 HTTP 状态码映射）."""
         session_id = req.session_id or ""
         turn_id = 0
         replayed = False
         reply_kind = ReplyKind.COMPOSED_ANSWER
         answer = ""
+        has_message = False
         issue_ids: list[int] = []
         recommendations: list[RecommendedItem] = []
         state = TurnState.FAILED
@@ -415,6 +471,7 @@ class CustomerServiceOrchestrator:
                 turn_id = int(frame.data["turn_id"])
                 replayed = bool(frame.data.get("replayed", False))
             elif frame.event == "message":
+                has_message = True
                 reply_kind = ReplyKind(str(frame.data["reply_kind"]))
                 answer = str(frame.data["content"])
                 issue_ids = [int(x) for x in frame.data.get("issue_ids", [])]
@@ -426,7 +483,20 @@ class CustomerServiceOrchestrator:
             elif frame.event == "end":
                 state = TurnState(str(frame.data["state"]))
             elif frame.event == "error":
-                raise RuntimeError(f"[{frame.data.get('code')}] {frame.data.get('message')}")
+                code = str(frame.data.get("code") or "INTERNAL_TURN_ERROR")
+                msg = str(frame.data.get("message") or "请求执行失败")
+                raise TurnExecutionError(
+                    code=code,
+                    message=msg,
+                    status_code=_ERROR_CODE_TO_HTTP_STATUS.get(code, 500),
+                )
+
+        if replayed and not has_message and state != TurnState.PUBLISHED:
+            raise TurnExecutionError(
+                code="TURN_IN_PROGRESS",
+                message="相同请求号正在处理中，请稍后重试获取结果",
+                status_code=409,
+            )
 
         return ChatSyncResponse(
             session_id=session_id,
@@ -439,17 +509,29 @@ class CustomerServiceOrchestrator:
             replayed=replayed,
         )
 
+    @staticmethod
+    def _resolve_part_result_code(
+        *,
+        decision: PartRetrievalDecision,
+        turn_reply_kind: ReplyKind,
+    ) -> str:
+        """将子问题最终处理结果映射为 `t_agent_part.result_code` 标准枚举编码."""
+        if turn_reply_kind == ReplyKind.LIMITED_ANSWER:
+            return "limited"
+        if turn_reply_kind == ReplyKind.CS_HANDOFF or decision.channel == DispatchChannel.FALLBACK_CHANNEL:
+            return "handoff"
+        if turn_reply_kind == ReplyKind.DIRECT_QA or decision.channel == DispatchChannel.FAST_DIRECT_QA:
+            return "direct_qa"
+        return "composed"
+
     async def _persist_search_round(
         self,
         *,
         part_db_id: int,
-        rnd: object,
+        rnd: SearchRoundRecord,
         decision: PartRetrievalDecision,
         is_final_round: bool,
     ) -> None:
-        from esp_agent.rag.dual_retriever import SearchRoundRecord
-
-        assert isinstance(rnd, SearchRoundRecord)
         std_retained = (
             [
                 ev
@@ -520,23 +602,26 @@ class CustomerServiceOrchestrator:
             },
             ensure_ascii=False,
         )
-        try:
-            agent = self._agents.create_understanding_agent()
-            msg = await agent.reply(
-                inputs=UserMsg(name="user", content=prompt),
-                structured_schema=UnderstandingResult,
-            )
-            if msg.structured_output:
-                raw_parsed = UnderstandingResult.model_validate(msg.structured_output)
-                return self._understanding_normalizer.normalize_and_guard(
-                    raw_result=raw_parsed,
-                    user_raw_query=req.query,
-                    gateway_role=req.user_role,
-                    gateway_permissions=req.permission_points,
-                    recent_issues=recent_issues,
+        if self._agents is not None:
+            try:
+                from agentscope.message import UserMsg
+
+                agent = self._agents.create_understanding_agent()
+                msg = await agent.reply(
+                    inputs=UserMsg(name="user", content=prompt),
+                    structured_schema=UnderstandingResult,
                 )
-        except Exception as exc:
-            logger.warning("UnderstandingAgent 结构化调用降级至确定性拆题引擎: %s", exc)
+                if msg.structured_output:
+                    raw_parsed = UnderstandingResult.model_validate(msg.structured_output)
+                    return self._understanding_normalizer.normalize_and_guard(
+                        raw_result=raw_parsed,
+                        user_raw_query=req.query,
+                        gateway_role=req.user_role,
+                        gateway_permissions=req.permission_points,
+                        recent_issues=recent_issues,
+                    )
+            except Exception as exc:
+                logger.warning("UnderstandingAgent 结构化调用降级至确定性拆题引擎: %s", exc)
 
         return self._understanding_normalizer.decompose_by_rules(
             query=req.query,
@@ -607,33 +692,36 @@ class CustomerServiceOrchestrator:
             )
 
             llm_questions: list[str] = []
-            try:
-                recommender = self._agents.create_followup_recommender_agent()
-                payload = json.dumps(
-                    {
-                        "answered_queries": answered_queries,
-                        "topics": active_topics,
-                        "known_conditions": [
-                            p.known_conditions.model_dump(mode="json") for p in parts
-                        ],
-                        "available_evidence_titles": [
-                            ev.title
-                            for d in decisions
-                            for ev in d.adopted_evidences
-                            if ev.title
-                        ],
-                    },
-                    ensure_ascii=False,
-                )
-                msg = await recommender.reply(
-                    inputs=UserMsg(name="followup_ctx", content=payload),
-                    structured_schema=_FollowupCandidateList,
-                )
-                if msg.structured_output:
-                    parsed = _FollowupCandidateList.model_validate(msg.structured_output)
-                    llm_questions = parsed.questions
-            except Exception as llm_exc:
-                logger.warning("动态追问模型生成降级至纯运营题卡池筛选: %s", llm_exc)
+            if self._agents is not None:
+                try:
+                    from agentscope.message import UserMsg
+
+                    recommender = self._agents.create_followup_recommender_agent()
+                    payload = json.dumps(
+                        {
+                            "answered_queries": answered_queries,
+                            "topics": active_topics,
+                            "known_conditions": [
+                                p.known_conditions.model_dump(mode="json") for p in parts
+                            ],
+                            "available_evidence_titles": [
+                                ev.title
+                                for d in decisions
+                                for ev in d.adopted_evidences
+                                if ev.title
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                    msg = await recommender.reply(
+                        inputs=UserMsg(name="followup_ctx", content=payload),
+                        structured_schema=_FollowupCandidateList,
+                    )
+                    if msg.structured_output:
+                        parsed = _FollowupCandidateList.model_validate(msg.structured_output)
+                        llm_questions = parsed.questions
+                except Exception as llm_exc:
+                    logger.warning("动态追问模型生成降级至纯运营题卡池筛选: %s", llm_exc)
 
             filtered = self._rec_filter.select_and_filter_followups(
                 answered_queries=answered_queries,

@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from esp_agent.api.deps import ServiceContainer, get_container
+from esp_agent.domain.exceptions import SessionPermissionError
 from esp_agent.domain.schemas import FeedbackSubmitRequest, FeedbackSubmitResponse
 from esp_agent.ops import FeedbackTriageService
 
@@ -20,8 +21,10 @@ async def submit_feedback(
     """只追加记录轮次或事项评价；点【未解决】时区分规则追问继续解答与个案异常转人工."""
     try:
         record = await container.ops_repo.append_feedback(req)
-    except PermissionError as exc:
+    except (SessionPermissionError, PermissionError) as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     decision = _triage_service.triage(
         scope=req.scope,

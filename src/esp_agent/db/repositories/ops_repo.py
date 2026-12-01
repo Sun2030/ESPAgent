@@ -12,10 +12,12 @@ from esp_agent.db.models import (
     AgentCardORM,
     AgentFeedbackORM,
     AgentImpressionORM,
+    AgentIssueORM,
     AgentSessionORM,
+    AgentTurnORM,
 )
-from esp_agent.domain.enums import CardStatus, FeedbackScope, ImpressionSurface
-from esp_agent.domain.exceptions import OptimisticLockConflictError
+from esp_agent.domain.enums import CardStatus, FeedbackScope, ImpressionSurface, UserRole
+from esp_agent.domain.exceptions import OptimisticLockConflictError, SessionPermissionError
 from esp_agent.domain.schemas import (
     CardCreateRequest,
     CardStatusUpdateRequest,
@@ -36,6 +38,43 @@ class OpsRepository:
     @staticmethod
     def _now() -> datetime:
         return datetime.now(UTC).replace(tzinfo=None)
+
+    async def ensure_session(
+        self,
+        *,
+        user_id: str,
+        cornum: str,
+        session_key: str,
+        user_role: UserRole = UserRole.UNKNOWN,
+    ) -> int:
+        """核验或初始化会话并返回 `session_pk`（严格校验 `user_id` 与 `cornum` 归属）."""
+        now = self._now()
+        async with self._db.transaction() as tx:
+            sess = (
+                await tx.execute(
+                    select(AgentSessionORM)
+                    .where(AgentSessionORM.session_key == session_key)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if sess is None:
+                sess = AgentSessionORM(
+                    id=self._id_gen.next_id(),
+                    session_key=session_key,
+                    user_id=user_id,
+                    cornum=cornum,
+                    user_role=user_role.value,
+                    title="",
+                    status="active",
+                    created_at=now,
+                    updated_at=now,
+                )
+                tx.add(sess)
+                await tx.flush()
+            else:
+                if sess.user_id != user_id or (cornum and sess.cornum and sess.cornum != cornum):
+                    raise SessionPermissionError("当前账号无权访问目标会话")
+            return sess.id
 
     async def fetch_home_cards(self, *, limit: int = 12) -> list[AgentCardORM]:
         """查询已上架（`published`）且开启首页展示位的推荐题卡（供角色兼容性进一步筛选）."""
@@ -214,8 +253,33 @@ class OpsRepository:
         async with self._db.transaction() as tx:
             sess_stmt = select(AgentSessionORM).where(AgentSessionORM.session_key == req.session_id)
             sess = (await tx.execute(sess_stmt)).scalar_one_or_none()
-            if sess is None or sess.user_id != req.user_id:
-                raise PermissionError("目标会话不存在或无权提交评价")
+            if (
+                sess is None
+                or sess.user_id != req.user_id
+                or (req.cornum and sess.cornum and sess.cornum != req.cornum)
+            ):
+                raise SessionPermissionError("目标会话不存在或无权提交评价")
+
+            if req.scope == FeedbackScope.TURN:
+                target_turn = (
+                    await tx.execute(
+                        select(AgentTurnORM).where(AgentTurnORM.id == target_id)
+                    )
+                ).scalar_one_or_none()
+                if target_turn is None:
+                    raise KeyError(f"目标轮次 {target_id} 不存在")
+                if target_turn.session_id != sess.id:
+                    raise SessionPermissionError("目标轮次不属于当前会话")
+            else:
+                target_issue = (
+                    await tx.execute(
+                        select(AgentIssueORM).where(AgentIssueORM.id == target_id)
+                    )
+                ).scalar_one_or_none()
+                if target_issue is None:
+                    raise KeyError(f"目标事项 {target_id} 不存在")
+                if target_issue.session_id != sess.id:
+                    raise SessionPermissionError("目标事项不属于当前会话")
 
             idem_stmt = select(AgentFeedbackORM).where(
                 AgentFeedbackORM.session_id == sess.id,
