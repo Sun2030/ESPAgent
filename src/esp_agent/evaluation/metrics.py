@@ -6,6 +6,8 @@ from collections import Counter
 from collections.abc import Sequence
 from datetime import datetime
 
+from pydantic import ValidationError
+
 from esp_agent.domain.enums import FailureRootCause, FeedbackValue
 from esp_agent.domain.schemas import (
     PartRetrievalDecision,
@@ -255,7 +257,13 @@ class QualityMetricsCalculator:
         undecided: list[str] = []
 
         for sample, good_verdict, bad_verdict in records:
-            if good_verdict is None or bad_verdict is None:
+            try:
+                good_verdict = VerificationVerdict.model_validate(good_verdict)
+                bad_verdict = VerificationVerdict.model_validate(bad_verdict)
+            except ValidationError:
+                undecided.append(sample.pair_id)
+                continue
+            if any({"invalid_semantic_verdict", "missing_claim_support"}.intersection(v.violated_rules) for v in (good_verdict, bad_verdict)):
                 undecided.append(sample.pair_id)
                 continue
 

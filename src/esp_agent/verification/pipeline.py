@@ -20,6 +20,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from pydantic import ValidationError
+
 from esp_agent.domain.enums import (
     DispatchChannel,
     EvidenceUsageRole,
@@ -33,11 +35,17 @@ from esp_agent.domain.schemas import (
     VerificationVerdict,
 )
 from esp_agent.rag.dual_retriever import DualTrackRetriever, PartRetrievalExecution
-from esp_agent.rag.evidence_filter import build_targeted_research_query, filter_candidates_for_part
+from esp_agent.rag.evidence_filter import (
+    adjudicate_conflicts,
+    build_targeted_research_query,
+    filter_candidates_for_part,
+)
 from esp_agent.utils.text_clean import strip_manual_section_numbers, strip_think_tags
+from esp_agent.verification.grounding import unverified_claims
 from esp_agent.verification.rule_verifier import (
     LayeredRuleVerifier,
     build_verdict_from_rule_report,
+    quote_supports_claim,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,7 +84,6 @@ class AgentScopeExecutionAdapter:
         user_raw_query: str,
         prompt_payload: str,
     ) -> tuple[str, list[str]]:
-        from agentscope.event import TextBlockDeltaEvent
         from agentscope.message import Msg, UserMsg
 
         target_obj = ""
@@ -97,23 +104,24 @@ class AgentScopeExecutionAdapter:
             target_object=target_obj,
             evidence_corpus="\n".join(ev_corpus_parts),
         )
-        chunks: list[str] = []
         final_msg: Msg | None = None
 
-        async for evt_or_msg in draft_agent.reply_stream(
-            inputs=UserMsg(name="orchestrator", content=prompt_payload),
-            yield_final_msg=True,
-        ):
-            if isinstance(evt_or_msg, TextBlockDeltaEvent) and isinstance(evt_or_msg.delta, str):
-                chunks.append(evt_or_msg.delta)
-            elif isinstance(evt_or_msg, Msg):
-                final_msg = evt_or_msg
+        try:
+            async for evt_or_msg in draft_agent.reply_stream(
+                inputs=UserMsg(name="orchestrator", content=prompt_payload),
+                yield_final_msg=True,
+            ):
+                if isinstance(evt_or_msg, Msg):
+                    final_msg = evt_or_msg
+        except Exception:
+            logger.warning("起草流未能正常结束", exc_info=True)
+            return "", ["incomplete_draft_stream"]
 
-        if final_msg is not None:
-            text = final_msg.get_text_content() or "".join(chunks)
-            precheck = list(final_msg.metadata.get("precheck_violations", []))
-            return strip_think_tags(text), precheck
-        return strip_think_tags("".join(chunks)), []
+        if final_msg is None or final_msg.finished_reason != "completed":
+            return "", ["incomplete_draft_stream"]
+        return strip_think_tags(final_msg.get_text_content() or ""), list(
+            final_msg.metadata.get("precheck_violations", [])
+        )
 
     async def run_semantic_review(self, *, verify_payload: str) -> VerificationVerdict:
         from agentscope.message import UserMsg
@@ -123,9 +131,12 @@ class AgentScopeExecutionAdapter:
             inputs=UserMsg(name="verifier_input", content=verify_payload),
             structured_schema=VerificationVerdict,
         )
-        if msg.structured_output:
+        if msg.finished_reason != "completed" or not msg.structured_output:
+            return VerificationVerdict.unavailable()
+        try:
             return VerificationVerdict.model_validate(msg.structured_output)
-        return VerificationVerdict(passed=True, action=RepairAction.PASS)
+        except ValidationError:
+            return VerificationVerdict.unavailable()
 
 
 @dataclass(slots=True)
@@ -160,7 +171,7 @@ class GenerationVerificationPipeline:
         self._retriever = retriever
         self._rules = rule_verifier or LayeredRuleVerifier()
         self._max_repair_rounds = max(0, max_repair_rounds)
-        self._cs_handoff_guide = cs_handoff_guide
+        self._cs_handoff_guide = self._rules.verified_handoff(cs_handoff_guide)
 
     async def verify_single_draft(
         self,
@@ -190,21 +201,58 @@ class GenerationVerificationPipeline:
         ):
             return VerificationVerdict(passed=True, action=RepairAction.PASS), False
 
-        verify_payload = json.dumps(
-            {
-                "parts": [p.model_dump(mode="json") for p in executable_parts],
-                "adopted_evidences": [
-                    ev.model_dump(mode="json") for d in decisions for ev in d.adopted_evidences
-                ],
-                "missing_aspect_notes": [
-                    d.missing_aspect_note for d in decisions if d.missing_aspect_note
-                ],
-                "draft_answer": draft_text,
-            },
-            ensure_ascii=False,
-        )
-        verdict = await self._port.run_semantic_review(verify_payload=verify_payload)
+        verdict = await self._review_candidate(user_raw_query, executable_parts, decisions, draft_text)
         return verdict, True
+
+    async def _review_candidate(
+        self,
+        query: str,
+        parts: Sequence[PartExtraction],
+        decisions: Sequence[PartRetrievalDecision],
+        candidate: str,
+    ) -> VerificationVerdict:
+        claims = unverified_claims(parts, decisions, candidate)
+        payload = {
+            "original_user_question": query,
+            "claims_to_verify": [{"claim": c.text, "part_seqs": c.part_seqs} for c in claims],
+            "parts": [p.model_dump(mode="json") for p in parts],
+            "evidence_by_part": [
+                {
+                    "part_seq": d.part_seq,
+                    "adopted_evidences": [e.model_dump(mode="json") for e in d.adopted_evidences],
+                    "missing_aspect_note": d.missing_aspect_note,
+                }
+                for d in decisions
+            ],
+            "draft_answer": candidate,
+        }
+        try:
+            result = await self._port.run_semantic_review(
+                verify_payload=json.dumps(payload, ensure_ascii=False)
+            )
+            verdict = VerificationVerdict.model_validate(result, from_attributes=True)
+            if verdict.passed and claims:
+                by_seq = {d.part_seq: d.adopted_evidences for d in decisions}
+                for claim in claims:
+                    if not any(
+                        c.claim == claim.text
+                        and c.part_seq in claim.part_seqs
+                        and any(
+                            e.entry_id == c.entry_id and quote_supports_claim(c.claim, c.quote, e.snippet)
+                            for e in by_seq.get(c.part_seq, [])
+                        )
+                        for c in verdict.claim_support
+                    ):
+                        return VerificationVerdict(
+                            passed=False,
+                            action=RepairAction.PARTIAL_REWRITE,
+                            violated_rules=["missing_claim_support"],
+                            repair_instruction=f"删除或重写未获当前子问原文支持的断言「{claim.text}」。",
+                        )
+            return verdict
+        except Exception:
+            logger.warning("语义复核未返回有效裁决", exc_info=True)
+            return VerificationVerdict.unavailable()
 
     async def run_buffered_loop(
         self,
@@ -219,7 +267,6 @@ class GenerationVerificationPipeline:
     ) -> BufferedGenerationResult:
         """执行服务端缓冲流式生成、同步规则预检、完稿复核与靶向修复收敛闭环."""
         working_decisions = [d.model_copy(deep=True) for d in decisions]
-        excluded_entry_ids: set[str] = set()
         previous_draft: str | None = None
         repair_instruction = ""
         last_violation_sig: tuple[str, ...] | None = None
@@ -234,7 +281,7 @@ class GenerationVerificationPipeline:
                 previous_draft=previous_draft,
                 repair_instruction=repair_instruction,
             )
-            raw_buffered, stream_precheck = await self._port.stream_draft_to_buffer(
+            raw_buffered, _ = await self._port.stream_draft_to_buffer(
                 user_raw_query=user_raw_query,
                 prompt_payload=prompt_payload,
             )
@@ -246,7 +293,6 @@ class GenerationVerificationPipeline:
                 executable_parts=executable_parts,
                 decisions=working_decisions,
                 exec_traces=exec_traces,
-                excluded_ids=excluded_entry_ids,
             )
             can_research = self._can_trigger_targeted_research(
                 executable_parts=executable_parts,
@@ -254,7 +300,7 @@ class GenerationVerificationPipeline:
             )
 
             # 注意：先对原始缓冲稿核验章节号泄露等规则，若仅因章节号残留且可自动净水，优先脱敏再核验其余硬规则
-            candidate_text = strip_manual_section_numbers(raw_buffered)
+            candidate_text = strip_manual_section_numbers(strip_think_tags(raw_buffered)).strip()
             rule_report = self._rules.verify_draft_deterministically(
                 draft_text=candidate_text,
                 user_raw_query=user_raw_query,
@@ -265,7 +311,9 @@ class GenerationVerificationPipeline:
             )
 
             verdict: VerificationVerdict
-            if not rule_report.passed:
+            if not raw_buffered.strip():
+                verdict = VerificationVerdict.unavailable()
+            elif not rule_report.passed:
                 verdict = build_verdict_from_rule_report(rule_report)
             elif self._rules.should_trigger_llm_semantic_review(
                 executable_parts=executable_parts,
@@ -273,30 +321,14 @@ class GenerationVerificationPipeline:
                 draft_text=candidate_text,
             ):
                 llm_verifier_calls += 1
-                verify_payload = json.dumps(
-                    {
-                        "parts": [p.model_dump(mode="json") for p in executable_parts],
-                        "adopted_evidences": [
-                            ev.model_dump(mode="json")
-                            for d in working_decisions
-                            for ev in d.adopted_evidences
-                        ],
-                        "missing_aspect_notes": [
-                            d.missing_aspect_note
-                            for d in working_decisions
-                            if d.missing_aspect_note
-                        ],
-                        "stream_precheck_hints": stream_precheck,
-                        "draft_answer": candidate_text,
-                    },
-                    ensure_ascii=False,
+                verdict = await self._review_candidate(
+                    user_raw_query, executable_parts, working_decisions, candidate_text
                 )
-                verdict = await self._port.run_semantic_review(verify_payload=verify_payload)
             else:
                 verdict = VerificationVerdict(passed=True, action=RepairAction.PASS)
 
             # 校验通过 -> 经最终出站安全净水器核验后放行
-            if verdict.passed or verdict.action == RepairAction.PASS:
+            if verdict.passed and verdict.action == RepairAction.PASS and not verdict.violated_rules:
                 clean_final, safe_ok = self._rules.sanitize_and_verify_outbound_text(
                     candidate_text,
                     user_raw_query=user_raw_query,
@@ -346,7 +378,6 @@ class GenerationVerificationPipeline:
                     executable_parts=executable_parts,
                     decisions=working_decisions,
                     exec_traces=exec_traces,
-                    excluded_ids=excluded_entry_ids,
                 )
                 if reselected:
                     previous_draft = None
@@ -398,12 +429,11 @@ class GenerationVerificationPipeline:
                     final_decisions=working_decisions,
                 )
 
-        handoff_clean, _ = self._rules.sanitize_and_verify_outbound_text(
-            self._cs_handoff_guide,
-            user_raw_query=user_raw_query,
-        )
+        handoff_clean = self._cs_handoff_guide
+        if not handoff_clean:
+            raise RuntimeError("NO_VERIFIED_ANSWER_OR_HANDOFF")
         return BufferedGenerationResult(
-            final_answer=handoff_clean or self._cs_handoff_guide,
+            final_answer=handoff_clean,
             reply_kind=ReplyKind.CS_HANDOFF,
             strategy_id="v1_degraded_cs_handoff",
             attempts_used=len(repair_history),
@@ -446,11 +476,10 @@ class GenerationVerificationPipeline:
         executable_parts: Sequence[PartExtraction],
         decisions: Sequence[PartRetrievalDecision],
         exec_traces: dict[int, PartRetrievalExecution] | None,
-        excluded_ids: set[str],
     ) -> bool:
         if not exec_traces:
             return False
-        adopted_ids = {ev.entry_id for d in decisions for ev in d.adopted_evidences}
+        used_by_seq = {d.part_seq: {e.identity for e in d.adopted_evidences + d.conflict_evidences} for d in decisions}
         part_by_seq = {p.seq: p for p in executable_parts}
         for seq, trace in exec_traces.items():
             part = part_by_seq.get(seq)
@@ -460,7 +489,7 @@ class GenerationVerificationPipeline:
                 pool = rnd.std_result.candidates + rnd.manual_result.candidates
                 valid_pool, _ = filter_candidates_for_part(part, pool)
                 for cand in valid_pool:
-                    if cand.entry_id not in adopted_ids and cand.entry_id not in excluded_ids:
+                    if cand.identity not in used_by_seq.get(seq, set()):
                         return True
         return False
 
@@ -470,7 +499,6 @@ class GenerationVerificationPipeline:
         executable_parts: Sequence[PartExtraction],
         decisions: list[PartRetrievalDecision],
         exec_traces: dict[int, PartRetrievalExecution],
-        excluded_ids: set[str],
     ) -> bool:
         """从本轮已有候选池剔除混入的可疑切片并替换为干净的目标业务证据."""
         part_by_seq = {p.seq: p for p in executable_parts}
@@ -482,34 +510,41 @@ class GenerationVerificationPipeline:
             if part is None or trace is None:
                 continue
 
-            current_ids = {e.entry_id for e in dec.adopted_evidences}
+            current_ids = {e.identity for e in dec.adopted_evidences}
             all_raw = [
                 cand
                 for rnd in trace.rounds
                 for cand in (rnd.std_result.candidates + rnd.manual_result.candidates)
             ]
-            clean_valid, rejected = filter_candidates_for_part(part, all_raw)
-            for rej in rejected:
-                excluded_ids.add(rej.entry_id)
+            clean_valid, _ = filter_candidates_for_part(part, all_raw)
+            winners, _, conflicts, _ = adjudicate_conflicts(clean_valid)
+            dec.exclude_conflicts(conflicts)
+            blocked = {e.identity for e in dec.conflict_evidences}
 
             fresh_adopted: list[EvidenceRef] = []
-            seen: set[str] = set()
+            seen = set()
             # 优先选用尚未用过的合规候选，再保留通过严格过滤的原合规候选
-            for cand in sorted(
-                clean_valid,
-                key=lambda c: (c.entry_id in current_ids, -c.score),
-            ):
-                if cand.entry_id in excluded_ids or cand.entry_id in seen:
+            for cand in [
+                *winners,
+                *sorted(
+                    clean_valid,
+                    key=lambda c: (c.identity in current_ids, -c.score),
+                ),
+            ]:
+                if cand.identity in blocked or cand.identity in seen:
                     continue
-                seen.add(cand.entry_id)
+                seen.add(cand.identity)
                 fresh_adopted.append(cand.model_copy(update={"usage_role": EvidenceUsageRole.ADOPTED}))
-                if len(fresh_adopted) >= 3:
+                if len(fresh_adopted) >= max(3, len(winners)):
                     break
 
-            if fresh_adopted and {e.entry_id for e in fresh_adopted} != current_ids:
+            if fresh_adopted and {e.identity for e in fresh_adopted} != current_ids:
                 decisions[idx] = dec.model_copy(
                     update={
                         "adopted_evidences": fresh_adopted,
+                        "direct_standard_answer": None,
+                        "channel": DispatchChannel.REGULAR_COMPOSE,
+                        "supplementary_evidences": [],
                         "strategy_id": "v1_reselected_evidence",
                     }
                 )
@@ -565,7 +600,7 @@ class GenerationVerificationPipeline:
             if not q_override:
                 continue
 
-            next_round_no = len(trace.rounds) + 1
+            next_round_no = max(r.round_no for r in trace.rounds) + 1
             std_res, man_res = await self._retriever.retrieve_both(part, query_override=q_override)
             from esp_agent.rag.dual_retriever import SearchRoundRecord
 
@@ -577,19 +612,30 @@ class GenerationVerificationPipeline:
                     manual_result=man_res,
                 )
             )
+
+            # Re-adjudicate the union, including earlier binding rulings and rejected versions.
+            def merged(track, previous):
+                candidates = {e.identity: e for e in [*track.candidates, *previous]}
+                return track.model_copy(update={"candidates": list(candidates.values())})
+
+            previous = dec.adopted_evidences + dec.supplementary_evidences + dec.conflict_evidences
             new_dec = self._retriever.adjudicate_dispatch(
                 part=part,
-                std_result=std_res,
-                manual_result=man_res,
+                std_result=merged(
+                    std_res, [e for e in previous if e.source_kind == std_res.source_kind]
+                ),
+                manual_result=merged(
+                    man_res, [e for e in previous if e.source_kind == man_res.source_kind]
+                ),
                 tried_queries=tried | {q_override},
                 allow_re_search=False,
             )
+            new_dec.exclude_conflicts(dec.conflict_evidences + trace.historical_conflicts)
             trace.decision = new_dec
             if on_extra_search is not None:
                 await on_extra_search(part.seq, trace, next_round_no)
 
-            if new_dec.adopted_evidences:
-                decisions[idx] = new_dec
-                updated_any = True
+            decisions[idx] = new_dec
+            updated_any |= bool(new_dec.adopted_evidences)
 
         return updated_any

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
@@ -33,6 +34,7 @@ class TDSQLDatabaseManager:
             # 若环境变量沿用旧版同步前缀，自动平滑转换为 asyncmy 异步驱动前缀
             dsn = dsn.replace("mysql+pymysql://", "mysql+asyncmy://", 1)
 
+        self._active: ContextVar[AsyncSession | None] = ContextVar("turn_write_session", default=None)
         self._engine: AsyncEngine = create_async_engine(
             dsn,
             echo=settings.db_echo_sql,
@@ -55,15 +57,27 @@ class TDSQLDatabaseManager:
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:
         """提供只读查询会话上下文."""
+        active = self._active.get()
+        if active is not None:
+            yield active
+            return
         async with self._session_factory() as db_session:
             yield db_session
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[AsyncSession]:
         """提供自动提交/回滚的短事务上下文（切勿在块内发起 LLM 或 RAG 网络请求）."""
+        active = self._active.get()
+        if active is not None:
+            yield active
+            return
         async with self._session_factory() as db_session:
             async with db_session.begin():
-                yield db_session
+                token = self._active.set(db_session)
+                try:
+                    yield db_session
+                finally:
+                    self._active.reset(token)
 
     async def ping(self) -> bool:
         """用于 `/health/readiness` 探针检测 TDSQL 连通性."""

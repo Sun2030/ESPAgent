@@ -31,10 +31,13 @@ from esp_agent.domain.schemas import (
     SingleTrackSearchResult,
 )
 from esp_agent.rag.evidence_filter import (
+    adjudicate_conflicts,
     build_targeted_research_query,
-    detect_cross_source_conflict,
+    covers_requested_action,
     filter_candidates_for_part,
     is_condition_compatible_for_direct_qa,
+    requested_action,
+    scope_evidence_for_answer,
 )
 
 
@@ -65,6 +68,55 @@ class PartRetrievalExecution:
 
     decision: PartRetrievalDecision
     rounds: list[SearchRoundRecord] = field(default_factory=list)
+    historical_conflicts: list[EvidenceRef] = field(default_factory=list)
+
+
+def restore_retrieval(
+    part: PartExtraction,
+    rounds: list[SearchRoundRecord],
+    checkpoint: dict | None,
+    retriever: DualTrackRetriever,
+) -> PartRetrievalExecution | None:
+    """Recover the exact selected snippets. Older status-only logs require a new, numbered search."""
+    if not rounds:
+        return None
+    if checkpoint:
+        rounds = [r for r in rounds if r.round_no >= checkpoint["first_round"]]
+    if not rounds:
+        return None
+    refs = {
+        e.identity: e
+        for r in rounds
+        for track in (r.std_result, r.manual_result)
+        for e in track.candidates
+    }
+    if not any(e.usage_role == EvidenceUsageRole.ADOPTED for e in refs.values()):
+        return None
+    if checkpoint:
+        adopted = [refs[tuple(key)] for key in checkpoint["evidence_order"]]
+        decision = PartRetrievalDecision.model_validate(
+            {
+                **checkpoint,
+                "adopted_evidences": adopted,
+                "conflict_evidences": [
+                    e for e in refs.values() if e.usage_role == EvidenceUsageRole.CONFLICT
+                ],
+                "supplementary_evidences": [
+                    e for e in refs.values() if e.usage_role == EvidenceUsageRole.SUPPLEMENTARY
+                ],
+            }
+        )
+        if decision.channel == DispatchChannel.FAST_DIRECT_QA:
+            decision.direct_standard_answer = adopted[0].snippet
+    else:
+        last = rounds[-1]
+        decision = retriever.adjudicate_dispatch(
+            part=part, std_result=last.std_result, manual_result=last.manual_result
+        )
+    decision.exclude_conflicts(
+        [e for e in refs.values() if e.usage_role == EvidenceUsageRole.CONFLICT]
+    )
+    return PartRetrievalExecution(decision, rounds)
 
 
 class DualTrackRetriever:
@@ -195,6 +247,11 @@ class DualTrackRetriever:
         valid_std, rejected_std = filter_candidates_for_part(part, std_result.candidates)
         valid_manual, rejected_manual = filter_candidates_for_part(part, manual_result.candidates)
 
+        winners, compatible_manual, conflict_list, has_condition_branch = adjudicate_conflicts(
+            valid_std + valid_manual
+        )
+        deciding_ids = {s.identity for s in winners}
+
         # 2. 检索接口故障（SearchStatus.ERROR）严格隔离处理——严禁误报为“不支持该业务”
         std_err = std_result.status == SearchStatus.ERROR
         man_err = manual_result.status == SearchStatus.ERROR
@@ -211,7 +268,7 @@ class DualTrackRetriever:
             # 单路故障但另一路已有明确匹配证据：允许输出已确认部分，但禁走无复核快通道，并附未核实提示
             adopted_degraded = [
                 c.model_copy(update={"usage_role": EvidenceUsageRole.ADOPTED})
-                for c in (valid_std[:2] + valid_manual[:3])
+                for c in ([s for s in valid_std if s in valid_std[:2] or s.identity in deciding_ids] + compatible_manual[:3])
             ]
             failed_source_label = "标准问答库" if std_err else "用户操作手册"
             return PartRetrievalDecision(
@@ -219,6 +276,7 @@ class DualTrackRetriever:
                 channel=DispatchChannel.REGULAR_COMPOSE,
                 strategy_id="v1_single_track_degraded_compose",
                 adopted_evidences=adopted_degraded,
+                conflict_evidences=conflict_list,
                 missing_aspect_note=(
                     f"{failed_source_label}当前连接异常，以下仅展示已核实依据内容；未确认部分暂不下定论，可联系客服核实。"
                 ),
@@ -250,42 +308,13 @@ class DualTrackRetriever:
                 missing_aspect_note=note,
             )
 
-        # 4. 两路同时有候选时：执行冲突裁定（同条件直接冲突以标准问答为准；角色/审批条件差异分情况作答）
-        conflict_list: list[EvidenceRef] = []
-        compatible_manual: list[EvidenceRef] = []
-        has_condition_branch = False
-
-        if valid_std and valid_manual:
-            primary_std = valid_std[0]
-            for man_ev in valid_manual:
-                verdict = detect_cross_source_conflict(primary_std, man_ev)
-                if verdict == "direct_conflict":
-                    conflict_list.append(
-                        man_ev.model_copy(update={"usage_role": EvidenceUsageRole.CONFLICT})
-                    )
-                elif verdict == "condition_branch":
-                    has_condition_branch = True
-                    compatible_manual.append(man_ev)
-                else:
-                    compatible_manual.append(man_ev)
-        else:
-            compatible_manual = list(valid_manual)
-
         # 5. 直出快通道判定：标准问答高分命中 + 动作与已知条件完全匹配 + 无需分情况展开补充
         if valid_std:
             top_std = valid_std[0]
-            needs_manual_step_complement = (
-                part.action in ("adjust", "configure", "update", "query", "cancel")
-                and not any(
-                    step_cue in top_std.snippet
-                    for step_cue in ("步骤", "进入", "点击", "页面", "菜单", "路径")
-                )
-                and bool(compatible_manual)
-            )
             if (
                 top_std.score >= threshold
                 and not has_condition_branch
-                and not needs_manual_step_complement
+                and not conflict_list
                 and is_condition_compatible_for_direct_qa(part, top_std)
             ):
                 adopted_std = top_std.model_copy(update={"usage_role": EvidenceUsageRole.ADOPTED})
@@ -305,13 +334,13 @@ class DualTrackRetriever:
 
         # 6. 常规组合生成通道：计算策略标识与部分覆盖缺口提示
         adopted_combined: list[EvidenceRef] = [
-            s.model_copy(update={"usage_role": EvidenceUsageRole.ADOPTED}) for s in valid_std[:2]
+            s.model_copy(update={"usage_role": EvidenceUsageRole.ADOPTED}) for s in valid_std if s in valid_std[:2] or s.identity in deciding_ids
         ] + [
             m.model_copy(update={"usage_role": EvidenceUsageRole.ADOPTED})
             for m in compatible_manual[:3]
         ]
 
-        if valid_std and conflict_list and not compatible_manual:
+        if conflict_list:
             strategy = "v1_dual_conflict_std_wins"
         elif has_condition_branch:
             strategy = "v1_dual_branch_by_condition"
@@ -350,9 +379,18 @@ class DualTrackRetriever:
             return "现有知识库资料仅明确记载了「个人承债商务卡」的相关规则，暂未提及「单位承债商务卡」支持该操作。"
 
         # 典型实测案例：问“公司快到期积分如何查询”，若资料仅提功能存在却无任何具体菜单/按钮描述
-        if part.action == "query" and not any(
+        if requested_action(part) == "query" and not any(
             ui_kw in joined for ui_kw in ("进入", "点击", "页签", "页面", "菜单", "展开")
         ):
             return "现有资料仅说明平台具备该查询能力，暂缺更细粒度的页面按钮路径描述。"
 
+        if adopted and not any(scope_evidence_for_answer(part, ev, ev.snippet) for ev in adopted):
+            return f"现有资料未能核实您所问「{part.question_text}」在当前条件下的办理规则。"
+        if adopted and part.known_conditions.is_group_customer is None:
+            groups = {ev.applicable_conditions.is_group_customer for ev in adopted}
+            if groups in ({True}, {False}):
+                missing = "非集团型" if groups == {True} else "集团型"
+                return f"现有资料尚未说明{missing}客户在本问题下的适用规则。"
+        if not any(covers_requested_action(part, ev.snippet) for ev in adopted):
+            return f"现有依据尚未说明「{part.question_text}」所需的具体规则或办理步骤。"
         return None

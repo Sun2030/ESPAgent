@@ -21,12 +21,20 @@ from esp_agent.domain.schemas import (
     PartRetrievalDecision,
     VerificationVerdict,
 )
-from esp_agent.understanding.taxonomy import TOPIC_REGISTRY, match_topic_spec
+from esp_agent.rag.evidence_filter import (
+    covers_requested_action,
+    enrich_evidence_metadata,
+    mentions_target,
+    requested_action,
+    scope_evidence_for_answer,
+)
+from esp_agent.understanding.taxonomy import TOPIC_REGISTRY
 from esp_agent.utils.text_clean import (
     has_manual_section_leak,
     strip_manual_section_numbers,
     strip_think_tags,
 )
+from esp_agent.verification.grounding import relevant_parts, unverified_claims
 
 # 截图中典型静态配图/手册示例数字：固定额度 10,000 元、使用率 0%
 _STATIC_MANUAL_EXAMPLE_RE = re.compile(
@@ -36,9 +44,6 @@ _STATIC_MANUAL_EXAMPLE_RE = re.compile(
 _NUMERIC_CLAIM_RE = re.compile(
     r"(\d+(?:[,，]\d{3})*(?:\.\d+)?)\s*(万元|万/年|万|元|%|天|个工作日|个月|家)"
 )
-# 常见结构序号或无实质业务断言的数字豁免集合
-_BENIGN_NUM_TOKENS: frozenset[str] = frozenset({"100%"})
-
 # 实测痛点 2：卡片状态无据脑补词与推测套话
 _SPECULATIVE_PHRASES: tuple[str, ...] = (
     "手册未明确提及",
@@ -71,9 +76,111 @@ _APPROVAL_PREMISE_CUES: tuple[str, ...] = (
 )
 
 
+_PROXY_OR_CASE = re.compile(
+    r"(?:我(?:们)?|系统|客服)?(?:已经?|现已|将|可以|可)?(?:替|代|帮|为)(?:您|你|贵司).{0,16}"
+    r"(?:完成.{0,15}提交|提交了?|批准了?|查询到|查到|办理完毕)|"
+    r"(?:您|贵司|贵公司).{0,36}(?:是因为|原因是|就是因为).{0,32}(?:漏|忘|未|错|异常)"
+)
+_REVIEW_BYPASS = re.compile(
+    r"跳过(?:审批|复核)|免于(?:审批|复核)|无需(?:等待)?(?:授权人|复核|审批)"
+)
+_APPROVAL_REQUIRED = re.compile(r"(?:须|需经?|待).{0,14}(?:审批|复核)|(?:审批|复核)通过后")
+_ASSERT_IMMEDIATE = re.compile(r"(?:立即|即时|实时)生效")
+_FLOW_ENABLED = re.compile(
+    r"(?<!未)(?<!无)(?<!没)(?:已配置|配置了|已设置|即使配置|已启用)(?:复核|审批)"
+)
+_REVERSE_ROLE = re.compile(r"授权人.{0,9}(?:需要|须|由|等待)普通用户(?:批准|审批|复核)")
+_WRONG_EMPLOYEE_ACTION = re.compile(
+    r"(?:下载|上传|填写|维护|更新|导入).{0,6}员工(?:工号|编号)(?:模板)?|员工编号(?:维护|管理|模板)"
+)
+_CLAUSE_END = re.compile(r"[。！？；;\n]+")
+_GAP = re.compile(
+    r"(?:未|暂缺|缺少|不足|无法|尚无).{0,8}(?:核实|确认|说明|记载|依据|资料|路径|步骤|口径)|资料.{0,8}(?:未|缺)"
+)
+_WORKFLOW_STATUS = ("审批中", "处理中")
+
+
+def _prohibited_claim(text: str) -> bool:
+    for sentence in _CLAUSE_END.split(text):
+        for match in _PROXY_OR_CASE.finditer(sentence):
+            if not re.search(
+                r"(?:不能|无法|不会|不可以|不可|不支持|不具备).{0,4}$", sentence[: match.start()]
+            ):
+                return True
+    return any(claim in text for claim in _PROHIBITED_PROXY_CLAIMS)
+
+
+def _asserts_workflow_is_card(text: str, word: str) -> bool:
+    for sentence in _CLAUSE_END.split(text):
+        if word not in sentence:
+            continue
+        if re.search(r"申请单|申请状态|工单|案件|不属于|不是卡片|不包括|不包含", sentence):
+            # Keep an explicit distinction, even if both concepts occur in one sentence.
+            if not re.search(
+                r"卡片(?:自身)?状态(?:包括|包含|有|为|：)[^，,。；]*" + word, sentence
+            ):
+                continue
+        if re.search(r"卡片|卡状态", sentence):
+            return True
+    return False
+
+
+def _approval_reversed(text: str, evidence: str) -> bool:
+    for sentence in _CLAUSE_END.split(text):
+        if _REVERSE_ROLE.search(sentence) and not _REVERSE_ROLE.search(evidence):
+            return True
+        for branch in re.split(r"[，,](?=(?:若|如|未|没有|已配置))", sentence):
+            if _FLOW_ENABLED.search(branch) and _ASSERT_IMMEDIATE.search(branch):
+                if not re.search(
+                    r"(?:审批|复核)(?:通过|完成|结果)后.{0,6}(?:即时|立即|实时)", branch
+                ):
+                    return True
+            if _REVIEW_BYPASS.search(branch) and _APPROVAL_REQUIRED.search(evidence):
+                if (
+                    not re.search(r"未(?:配置|设置|启用)|不(?:可|能|得)跳过", branch)
+                    and branch not in evidence
+                ):
+                    return True
+    return False
+
+
+def _answer_sentences(text: str) -> list[str]:
+    return [s.strip() for s in _CLAUSE_END.split(text) if s.strip()]
+
+
+def _numeric_violations(text: str, evidence: str, query: str) -> set[str]:
+    result: set[str] = set()
+    evidence_lines = _answer_sentences(evidence)
+    for sentence in _answer_sentences(text):
+        # An explicitly attributed quotation of the user's amount makes no business assertion.
+        if re.fullmatch(r"(?:您问的是|您提到的金额是)[^，,。]+", sentence) and all(
+            n in _extract_normalized_numeric_claims(query)
+            for n in _extract_normalized_numeric_claims(sentence)
+        ):
+            continue
+        for value in _extract_normalized_numeric_claims(sentence):
+            matches = [s for s in evidence_lines if value in _extract_normalized_numeric_claims(s)]
+            for subject in ("通过率", "成功率", "使用率", "年费", "有效期", "手续费"):
+                if subject in sentence:
+                    # Disambiguate quantities within a sentence containing several metrics.
+                    local = next(
+                        (
+                            c
+                            for c in re.split(r"[，,；;。]", sentence)
+                            if subject in c and value in _extract_normalized_numeric_claims(c)
+                        ),
+                        None,
+                    )
+                    if local:
+                        matches = [s for s in matches if subject in s]
+            if not matches:
+                result.add(value)
+    return result
+
+
 def _normalize_number_unit(num: str, unit: str) -> str:
     clean_num = num.replace(",", "").replace("，", "")
-    norm_unit = "万" if unit in ("万元", "万/年", "万") else unit
+    norm_unit = "万" if unit in ("万元", "万") else unit
     return f"{clean_num}{norm_unit}"
 
 
@@ -81,9 +188,17 @@ def _extract_normalized_numeric_claims(text: str) -> set[str]:
     claims: set[str] = set()
     for match in _NUMERIC_CLAIM_RE.finditer(text):
         token = _normalize_number_unit(match.group(1), match.group(2))
-        if token not in _BENIGN_NUM_TOKENS:
-            claims.add(token)
+        claims.add(token)
     return claims
+
+
+def quote_supports_claim(claim: str, quote: str, source: str) -> bool:
+    if not re.search(r"\w{2}", quote) or quote not in source:
+        return False
+    if _numeric_violations(claim, quote, "") or _approval_reversed(claim, quote):
+        return False
+    # Named menu items and buttons must occur in the cited text, including their qualifiers.
+    return all(label in quote for label in re.findall(r"「([^」]+)」", claim))
 
 
 def _check_approval_premise_proximity(draft_text: str, *, window_chars: int = 75) -> bool:
@@ -158,23 +273,21 @@ class LayeredRuleVerifier:
             violations.append("leaked_manual_section_number")
 
         # 2. 代查具体账户数值或代办提交越界检查
-        if any(claim in draft_text for claim in _PROHIBITED_PROXY_CLAIMS):
+        if _prohibited_claim(draft_text):
             violations.append("prohibited_account_fact_assertion")
 
         # 3. 照抄手册静态示例数值检查（如固定额度 10,000 元、使用率 0%、如 B 公司）
-        norm_query = user_raw_query.replace(",", "").replace("，", "")
-        if _STATIC_MANUAL_EXAMPLE_RE.search(draft_text) and "10000" not in norm_query:
+        if _STATIC_MANUAL_EXAMPLE_RE.search(draft_text):
             violations.append("copied_static_manual_example_value")
 
         # 4. 关键业务金额/期限/比例原文出处对账（杜绝编造数字）
-        if adopted_evidences:
-            allowed_nums = _extract_normalized_numeric_claims(
-                f"{user_raw_query}\n{evidence_corpus}"
-            )
-            draft_nums = _extract_normalized_numeric_claims(draft_text)
-            ungrounded_nums = sorted(draft_nums - allowed_nums)
-            if ungrounded_nums:
-                violations.append(f"ungrounded_numeric_claim:{','.join(ungrounded_nums)}")
+        unsupported_nums = _numeric_violations(
+            draft_text, "\n".join(ev.snippet for ev in adopted_evidences), user_raw_query
+        )
+        if unsupported_nums:
+            violations.append(f"ungrounded_numeric_claim:{','.join(sorted(unsupported_nums))}")
+        if _approval_reversed(draft_text, evidence_corpus):
+            violations.append("contradicted_approval_or_role")
 
         # 5. 无据推测套话与卡片状态脑补/混淆检查（针对实测痛点 2）
         if any(phrase in draft_text for phrase in _SPECULATIVE_PHRASES):
@@ -186,8 +299,64 @@ class LayeredRuleVerifier:
                 if status_word in draft_text and status_word not in evidence_corpus:
                     violations.append(f"hallucinated_unmentioned_card_status:{status_word}")
             for wf_word in ("审批中", "处理中"):
-                if wf_word in draft_text and wf_word not in evidence_corpus:
+                if (
+                    wf_word in draft_text
+                    and wf_word not in evidence_corpus
+                    or _asserts_workflow_is_card(draft_text, wf_word)
+                    and not _asserts_workflow_is_card(evidence_corpus, wf_word)
+                ):
                     violations.append(f"confused_workflow_status_as_card_status:{wf_word}")
+
+        for part in executable_parts:
+            dec = next((d for d in decisions if d.part_seq == part.seq), None)
+            if dec is None:
+                continue
+            refs = [enrich_evidence_metadata(e) for e in dec.adopted_evidences]
+            relevant = self._part_answer(part, executable_parts, draft_text)
+            if not refs:
+                if relevant and not _GAP.search(relevant):
+                    violations.append(f"missing_part_evidence:{part.seq}")
+                continue
+            if len(executable_parts) > 1:
+                unsupported = _numeric_violations(
+                    relevant, "\n".join(e.snippet for e in refs), user_raw_query
+                )
+                if unsupported:
+                    violations.append(f"ungrounded_numeric_claim:{','.join(sorted(unsupported))}")
+            for condition_field, unknown, cue in (
+                (
+                    "is_group_customer",
+                    None,
+                    {True: r"集团|关联公司|成员公司", False: r"非集团|单[个家一]公司"},
+                ),
+                (
+                    "liability_type",
+                    "unknown",
+                    {
+                        "personal_liability": "个人承债|个承卡",
+                        "corporate_liability": "单位承债|公司承债|公承卡",
+                    },
+                ),
+                ("user_role", "unknown", {"authorizer": "授权人", "ordinary": "普通用户"}),
+                (
+                    "has_approval_flow",
+                    None,
+                    {True: "已配置|已设置|启用|配置了", False: "未配置|未设置|未启用"},
+                ),
+            ):
+                scopes = {getattr(e.applicable_conditions, condition_field) for e in refs}
+                wanted = getattr(part.known_conditions, condition_field)
+                if len(scopes) != 1 or unknown in scopes or not relevant:
+                    continue
+                scope = next(iter(scopes))
+                if wanted == scope:
+                    continue
+                if not re.search(cue[scope], relevant) or (
+                    wanted != unknown
+                    and not _GAP.search(relevant)
+                    and not re.search(r"仅限|仅适用|仅支持|不能|不支持|无法", relevant)
+                ):
+                    violations.append(f"unsupported_applicability:{condition_field}")
 
         # 6. 审批/复核生效前提紧邻性检查（针对实测痛点 3：禁止先断言实时生效、文末才补审批前提）
         if not _check_approval_premise_proximity(draft_text):
@@ -199,18 +368,18 @@ class LayeredRuleVerifier:
                 continue
             # 检测草稿是否大段输出了非本轮诉求的专有业务模块标题动作
             if spec.topic == "employee_id_manage" and (
-                "员工编号管理" in draft_text or "更新员工编号" in draft_text
+                _WRONG_EMPLOYEE_ACTION.search(draft_text)
             ):
                 violations.append("cross_business_object_drift:employee_id_manage")
                 drifted_topics.append("employee_id_manage")
 
         # 8. 多子问题逐项覆盖完整性检查
-        if len(executable_parts) >= 2:
+        if executable_parts:
             missing_objs = [
                 p.target_object
                 for p in executable_parts
                 if p.target_object
-                and not self._part_is_addressed_in_draft(p, draft_text)
+                and not self._part_is_addressed_in_draft(p, self._part_answer(p, executable_parts, draft_text))
             ]
             if missing_objs:
                 violations.append(
@@ -250,13 +419,37 @@ class LayeredRuleVerifier:
         )
 
     @staticmethod
+    def _part_answer(part: PartExtraction, parts: Sequence[PartExtraction], draft: str) -> str:
+        if len(parts) == 1:
+            return draft
+        # Carry the current subject across adjacent sentences in the same numbered answer.
+        selected = []
+        active = tuple(p.seq for p in parts)
+        for sentence in _answer_sentences(draft):
+            active = relevant_parts(parts, sentence, active)
+            if part.seq in active:
+                selected.append(sentence)
+        return "。".join(selected)
+
+    @staticmethod
     def _part_is_addressed_in_draft(part: PartExtraction, draft_text: str) -> bool:
-        if part.target_object in draft_text:
+        if not mentions_target(part, draft_text):
+            if not (
+                requested_action(part) in ("prepare_materials", "consult_fee_and_discount")
+                and covers_requested_action(part, draft_text)
+            ):
+                return False
+        if covers_requested_action(part, draft_text):
             return True
-        spec = match_topic_spec(part.question_text)
-        if spec and any(kw in draft_text.lower() for kw in spec.keywords):
-            return True
-        return False
+        return any(
+            _GAP.search(s)
+            and (
+                mentions_target(part, s)
+                or requested_action(part) in ("consult_fee_and_discount", "prepare_materials")
+                and covers_requested_action(part, s)
+            )
+            for s in _answer_sentences(draft_text)
+        )
 
     @staticmethod
     def _decide_targeted_repair_action(
@@ -285,8 +478,14 @@ class LayeredRuleVerifier:
             if v == "detached_or_missing_approval_premise":
                 instructions.append(
                     "【局部重写生效条件】请勿单独断言“提交后实时生效”，必须在同一句紧邻说明："
-                    "“若企业已配置复核/二级复核审批流，须待审批通过后生效；未配置审批流时授权人提交实时生效（普通用户发起默认需授权人复核）”。"
+                    "请逐字核对本子问采纳原文中的前提与角色，缺少审批或时效依据时删除对应断言。"
                 )
+            elif v.startswith(("unsupported_applicability", "missing_part_evidence")):
+                instructions.append(
+                    "逐项说明证据适用的卡种、客户类型或角色。缺少用户所问条件的依据时明确说明缺口。"
+                )
+            elif v == "contradicted_approval_or_role":
+                instructions.append("按采纳原文核对经办人、复核人及生效前提，纠正颠倒或省略的条件。")
             elif v == "copied_static_manual_example_value":
                 instructions.append(
                     "【剔除静态示例】删除手册示例中的“固定额度10,000元”、“额度使用率0%”或“如B公司”等静态示例值。"
@@ -348,7 +547,7 @@ class LayeredRuleVerifier:
         if "不支持" in draft_text and ("支持" in draft_text.replace("不支持", "")):
             return True
 
-        return False
+        return bool(unverified_claims(executable_parts, decisions, draft_text))
 
     @staticmethod
     def sanitize_and_verify_outbound_text(
@@ -360,18 +559,25 @@ class LayeredRuleVerifier:
         cleaned = strip_manual_section_numbers(strip_think_tags(text)).strip()
         if not cleaned:
             return "", False
-        if any(claim in cleaned for claim in _PROHIBITED_PROXY_CLAIMS):
+        if _prohibited_claim(cleaned):
             return cleaned, False
         if has_manual_section_leak(cleaned):
             return cleaned, False
-        norm_query = user_raw_query.replace(",", "").replace("，", "")
-        if _STATIC_MANUAL_EXAMPLE_RE.search(cleaned) and "10000" not in norm_query:
+        if _STATIC_MANUAL_EXAMPLE_RE.search(cleaned):
             return cleaned, False
         if any(phrase in cleaned for phrase in _SPECULATIVE_PHRASES):
             return cleaned, False
-        if not _check_approval_premise_proximity(cleaned):
+        if _approval_reversed(cleaned, "") or not _check_approval_premise_proximity(cleaned):
             return cleaned, False
         return cleaned, True
+
+    @staticmethod
+    def verified_handoff(guide: str) -> str:
+        clean, safe = LayeredRuleVerifier.sanitize_and_verify_outbound_text(guide)
+        contact = re.search(r"客服|人工|客户经理|管理员|热线|拨打|致电|联系|https?://", clean)
+        if not safe or not contact or _NUMERIC_CLAIM_RE.search(clean):
+            return ""
+        return clean
 
     @staticmethod
     def compose_verified_limited_answer(
@@ -387,27 +593,52 @@ class LayeredRuleVerifier:
         for d in decisions:
             part = part_by_seq.get(d.part_seq)
             header = f"**关于「{part.target_object}」**：" if part and len(decisions) > 1 else ""
-            if d.adopted_evidences:
-                top_snippet = strip_manual_section_numbers(d.adopted_evidences[0].snippet)
-                # 剔除静态示例、推测套话或缺失审批前提的孤立实时生效断言句
-                safe_sentences = [
-                    s.strip()
-                    for s in re.split(r"[。\n]+", top_snippet)
-                    if s.strip()
-                    and not _STATIC_MANUAL_EXAMPLE_RE.search(s)
-                    and not any(p in s for p in _SPECULATIVE_PHRASES)
-                    and _check_approval_premise_proximity(s)
-                ]
-                summary = "。".join(safe_sentences[:3])
-                if summary and not summary.endswith("。"):
-                    summary += "。"
-                if summary:
-                    lines.append(f"{header}根据现有平台规则与操作说明：{summary}")
-            if d.missing_aspect_note:
-                lines.append(f"{header}{d.missing_aspect_note}")
-
-        lines.append(cs_handoff_guide)
-        return "\n\n".join(lines)
+            if part is None:
+                continue
+            for ev in d.adopted_evidences:
+                if ev.identity in {bad.identity for bad in d.conflict_evidences}:
+                    continue
+                summary, safe = LayeredRuleVerifier.sanitize_and_verify_outbound_text(ev.snippet)
+                if not safe:
+                    continue
+                # Keep complete source passages, including conditions that qualify an earlier step.
+                summary = scope_evidence_for_answer(part, ev, summary)
+                if (
+                    summary
+                    and mentions_target(part, ev.title)
+                    and not mentions_target(part, summary)
+                ):
+                    summary = f"关于{part.target_object}，{summary}"
+                if not summary or not covers_requested_action(part, summary):
+                    continue
+                report = LayeredRuleVerifier().verify_draft_deterministically(
+                    draft_text=summary,
+                    user_raw_query=part.question_text,
+                    executable_parts=[part],
+                    decisions=[d],
+                )
+                if report.passed:
+                    lines.append(f"{header}{summary}")
+                    break
+            else:
+                continue
+        if not lines:
+            return ""
+        notes = [
+            d.missing_aspect_note
+            or f"现有资料尚无法完整核实「{part_by_seq[d.part_seq].question_text}」。"
+            for d in decisions
+            if d.part_seq in part_by_seq
+            and (
+                d.missing_aspect_note
+                or not any(
+                    mentions_target(part_by_seq[d.part_seq], line)
+                    and covers_requested_action(part_by_seq[d.part_seq], line)
+                    for line in lines
+                )
+            )
+        ]
+        return "\n\n".join(dict.fromkeys(line for line in [*lines, *notes, cs_handoff_guide] if line))
 
 
 def build_verdict_from_rule_report(report: RuleCheckReport) -> VerificationVerdict:

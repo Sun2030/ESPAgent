@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from typing import Any, Protocol
@@ -225,12 +226,14 @@ class KPlusRAGClient:
     ) -> EvidenceRef:
         """将 KPlus 原始切片转换为富化章节定位与适用条件的结构化 `EvidenceRef`."""
         meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+        body = str(raw.get("content") or raw.get("answer") or raw.get("text") or "")
+        title = str(raw.get("title") or meta.get("title") or "")
         entry_id = str(
             raw.get("chunkId")
             or raw.get("docId")
             or raw.get("id")
             or meta.get("entry_id")
-            or "unknown"
+            or "content-sha256:" + hashlib.sha256(f"{title}\n{body}".encode()).hexdigest()
         )
         section_locator = meta.get("section") or raw.get("sectionLocator")
         conditions_raw = meta.get("conditions")
@@ -243,9 +246,10 @@ class KPlusRAGClient:
             source_kind=source_kind,
             route_key=route_key,
             entry_id=entry_id,
-            title=str(raw.get("title") or meta.get("title") or ""),
+            version=str(meta.get("version") or raw.get("version") or "") or None,
+            title=title,
             section_locator=str(section_locator) if section_locator else None,
-            snippet=str(raw.get("content") or raw.get("answer") or raw.get("text") or ""),
+            snippet=body,
             score=float(raw.get("score") or 0.0),
             applicable_conditions=conditions,
         )

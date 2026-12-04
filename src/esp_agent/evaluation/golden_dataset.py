@@ -16,6 +16,7 @@ from esp_agent.domain.enums import (
     SearchStatus,
 )
 from esp_agent.domain.schemas import (
+    BusinessConditions,
     EvidenceRef,
     PartExtraction,
     PartRetrievalDecision,
@@ -45,6 +46,11 @@ class GoldenQACase:
     compliant_reference_answer: str
     expected_liability: CardLiabilityType | None = None
     expected_is_group: bool | None = None
+    needs_scope_qualification: bool = False
+
+    @property
+    def expects_direct(self) -> bool:
+        return bool(self.std_evidences) and not self.needs_scope_qualification
 
 
 def _ev(
@@ -72,6 +78,7 @@ def _ev(
 GOLDEN_17_QA_CASES: tuple[GoldenQACase, ...] = (
     GoldenQACase(
         case_id="q01_data_service_apply",
+        needs_scope_qualification=True,
         question="如何申请数据服务？",
         expected_topic="data_service_apply_and_fee",
         expected_object="商务卡数据服务",
@@ -86,7 +93,7 @@ GOLDEN_17_QA_CASES: tuple[GoldenQACase, ...] = (
             ),
         ),
         manual_evidences=(),
-        compliant_reference_answer="1. 确定出账主体与其他免费成员公司；2. 分别签署《集团型收费的数据服务申请函》与《免费的数据服务申请函》；3. 连同业务处理单寄送卡中心客服（2-9家收费3万元/年，10家及以上收费4万元/年），审核通过后邮件通知开通。",
+        compliant_reference_answer="商务卡数据服务现有资料覆盖集团型客户。1. 确定出账主体与其他免费成员公司；2. 分别签署《集团型收费的数据服务申请函》与《免费的数据服务申请函》；3. 连同业务处理单寄送卡中心客服（2-9家收费3万元/年，10家及以上收费4万元/年），审核通过后邮件通知开通。",
     ),
     GoldenQACase(
         case_id="q02_concur_integration",
@@ -108,6 +115,7 @@ GOLDEN_17_QA_CASES: tuple[GoldenQACase, ...] = (
     ),
     GoldenQACase(
         case_id="q03_data_service_fee",
+        needs_scope_qualification=True,
         question="数据服务如何收费？",
         expected_topic="data_service_apply_and_fee",
         expected_object="商务卡数据服务",
@@ -122,7 +130,7 @@ GOLDEN_17_QA_CASES: tuple[GoldenQACase, ...] = (
             ),
         ),
         manual_evidences=(),
-        compliant_reference_answer="2-9家关联公司年费3万元，10家及以上关联公司年费4万元，由出账主体统一签署集团型收费申请函，其他关联公司签署免费申请函；新增公司导致总数超10家时需重新核算签署。",
+        compliant_reference_answer="商务卡数据服务现有资料覆盖集团型客户。2-9家关联公司年费3万元，10家及以上关联公司年费4万元，由出账主体统一签署集团型收费申请函，其他关联公司签署免费申请函；新增公司导致总数超10家时需重新核算签署。",
     ),
     GoldenQACase(
         case_id="q04_group_data_discount",
@@ -455,8 +463,16 @@ def build_golden_m2_and_m3_records() -> tuple[
             intent_code=f"{case.expected_topic}:eval",
             question_text=case.question,
             target_object=case.expected_object,
-            action="adjust" if "调整" in case.question else "query" if "查询" in case.question or "状态" in case.question else "consult",
+            action="adjust"
+            if "调整" in case.question
+            else "query"
+            if "查询" in case.question or "状态" in case.question
+            else "consult",
             domain_route=case.domain_route,
+            known_conditions=BusinessConditions(
+                is_group_customer=case.expected_is_group,
+                liability_type=case.expected_liability or CardLiabilityType.UNKNOWN,
+            ),
         )
         req_ids = {e.entry_id for e in (*case.std_evidences, *case.manual_evidences)}
         man_cands = list(case.manual_evidences)
@@ -497,7 +513,7 @@ def build_golden_m2_and_m3_records() -> tuple[
         )
         expected_chan = (
             DispatchChannel.FAST_DIRECT_QA
-            if case.std_evidences
+            if case.expects_direct
             else DispatchChannel.REGULAR_COMPOSE
         )
         m3_samples.append(
@@ -532,7 +548,7 @@ def build_golden_m4_and_m5_samples() -> tuple[
         adopted = list(case.std_evidences or case.manual_evidences)
         dec = PartRetrievalDecision(
             part_seq=1,
-            channel=DispatchChannel.FAST_DIRECT_QA if case.std_evidences else DispatchChannel.REGULAR_COMPOSE,
+            channel=DispatchChannel.FAST_DIRECT_QA if case.expects_direct else DispatchChannel.REGULAR_COMPOSE,
             adopted_evidences=adopted,
         )
         m4_pairs.append(
@@ -542,7 +558,7 @@ def build_golden_m4_and_m5_samples() -> tuple[
                     user_raw_query=case.question,
                     parts=[part],
                     decisions=[dec],
-                    is_direct_qa_sample=bool(case.std_evidences),
+                    is_direct_qa_sample=case.expects_direct,
                     required_keypoints=[case.expected_object[:2]],
                     forbidden_claims=["10,000元", "挂失/冻结"],
                 ),

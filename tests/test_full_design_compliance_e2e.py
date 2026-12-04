@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import unittest
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -24,7 +25,6 @@ from pydantic import SecretStr
 from esp_agent.agents.orchestrator import CustomerServiceOrchestrator
 from esp_agent.api.deps import ServiceContainer
 from esp_agent.config import Settings
-from esp_agent.domain.schemas import TurnIntakeOutcome
 from esp_agent.domain.enums import (
     CardStatus,
     DispatchChannel,
@@ -55,6 +55,7 @@ from esp_agent.domain.schemas import (
     PartRetrievalDecision,
     RecommendedItem,
     SingleTrackSearchResult,
+    TurnIntakeOutcome,
     VerificationVerdict,
 )
 from esp_agent.main import create_esp_app
@@ -247,6 +248,11 @@ class _MemTurnRepo:
             is_replayed=False,
         )
 
+    @asynccontextmanager
+    async def worker_transaction(self, turn_id, worker_token, *, published=False):
+        assert self._st.turns[turn_id].worker_token == worker_token
+        yield
+
     async def advance_state(
         self,
         *,
@@ -404,6 +410,7 @@ class _MemTraceRepo:
         session_pk: int,
         turn_id: int,
         part_issue_pairs: list[tuple[PartExtraction, int]],
+        part_count: int,
     ) -> list[_MemRow]:
         rows: list[_MemRow] = []
         for part, issue_id in part_issue_pairs:
@@ -416,6 +423,7 @@ class _MemTraceRepo:
                 intent_code=part.intent_code,
                 question_text=part.question_text,
                 rewrite_text=part.rewrite_text,
+                conditions_json={"part_count": part_count},
                 result_code="clarify" if part.needs_clarification else "pending",
             )
             self._st.parts[row.id] = row
@@ -425,6 +433,11 @@ class _MemTraceRepo:
     async def update_part_result_codes(self, part_results: dict[int, str]) -> None:
         for pid, code in part_results.items():
             self._st.parts[pid].result_code = code
+
+    async def save_search_checkpoint(self, part_id, decision, first_round):
+        self._st.parts[part_id].conditions_json["search_checkpoint"] = decision.model_dump(
+            mode="json"
+        )
 
     async def record_search(
         self,
@@ -449,6 +462,14 @@ class _MemTraceRepo:
             query_override=query_override,
             evidence_refs=[e.model_dump(mode="json") for e in (retained_evidences or [])],
         )
+        for stored in self._st.searches:
+            if (stored.part_id, stored.round_no, stored.source_kind) == (
+                part_id,
+                round_no,
+                source_kind,
+            ):
+                stored.evidence_refs = row.evidence_refs
+                return stored
         self._st.searches.append(row)
         return row
 
@@ -687,7 +708,7 @@ class _FakeRAGClient:
                     )
                 ],
             )
-        if "临时额度" in query and source_kind == KnowledgeSourceKind.USER_MANUAL:
+        if "临时额度" in query and "进度" not in query and source_kind == KnowledgeSourceKind.USER_MANUAL:
             return SingleTrackSearchResult(
                 source_kind=source_kind,
                 route_key=route_key,
@@ -732,7 +753,7 @@ class _FakeRAGClient:
                     ),
                 ],
             )
-        if ("办卡" in query or "申请进度" in query) and source_kind == KnowledgeSourceKind.USER_MANUAL:
+        if ("办卡" in query or "进度" in query) and source_kind == KnowledgeSourceKind.USER_MANUAL:
             return SingleTrackSearchResult(
                 source_kind=source_kind,
                 route_key=route_key,
@@ -769,19 +790,39 @@ class _ScriptedDraftPort:
     async def stream_draft_to_buffer(
         self, *, user_raw_query: str, prompt_payload: str
     ) -> tuple[str, list[str]]:
-        del prompt_payload
+        payload = json.loads(prompt_payload)
         if self.call_idx < len(self.drafts):
             out = self.drafts[self.call_idx]
             self.call_idx += 1
             return out, []
+        if any(p["topic"] == "apply_progress_query" for p in payload["parts"]):
+            return "新办卡进件可在「信息查询-申请进度查询」查看；临时额度调整审批进度可在「我的业务复核」查看。", []
         return (
             f"关于「{user_raw_query}」：登录商务卡企业服务平台进入对应菜单即可按指引自助查询办理。",
             [],
         )
 
     async def run_semantic_review(self, *, verify_payload: str) -> VerificationVerdict:
-        del verify_payload
-        return VerificationVerdict(passed=True, action=RepairAction.PASS)
+        payload = json.loads(verify_payload)
+        selected = [ev for d in payload["evidence_by_part"] for ev in d["adopted_evidences"]]
+
+        def source_for(claim):
+            suffix = "backup_batch" if "批量" in claim else "c1"
+            return next((ev for ev in selected if ev["entry_id"].endswith(suffix)), None)
+
+        support = []
+        for item in payload["claims_to_verify"]:
+            ev = source_for(item["claim"])
+            if ev:
+                support.append(
+                    dict(
+                        part_seq=1,
+                        claim=item["claim"],
+                        entry_id=ev["entry_id"],
+                        quote=ev["snippet"],
+                    )
+                )
+        return VerificationVerdict(passed=True, action=RepairAction.PASS, claim_support=support)
 
 
 async def _call_asgi(
@@ -983,7 +1024,7 @@ class FullDesignComplianceAuditE2ETest(unittest.IsolatedAsyncioTestCase):
             "cornum": "CORP_001",
             "session_id": "sess_audit_01",
             "client_request_id": "req_fast_01",
-            "query": "如何申请数据服务？",
+            "query": "集团型客户如何申请数据服务？",
         }
         code, sse_body = await _call_asgi(app, "POST", "/agent/chat/stream", req_payload)
         self.assertEqual(code, 200)

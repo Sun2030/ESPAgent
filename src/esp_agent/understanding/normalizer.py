@@ -226,7 +226,7 @@ def extract_explicit_user_conditions(
         k in user_text
         for k in ("集团", "子公司", "成员公司", "关联公司", "10家", "多家公司", "世界500强", "两战客户")
     ) and not any(neg in user_text for neg in ("不是集团", "非集团"))
-    pos_single = any(k in user_text for k in ("单家公司", "单一公司", "只有一家公司"))
+    pos_single = any(k in user_text for k in ("单家公司", "单一公司", "只有一家公司", "非集团", "不是集团"))
     if pos_single:
         is_group = False
         explicit_fields.add("is_group_customer")
@@ -706,7 +706,12 @@ class UnderstandingNormalizer:
 
         if part.needs_clarification and part.clarification_question:
             if part.clarification_slot in ("application_type", "ambiguous_referent"):
-                return True, part.clarification_slot, part.clarification_question
+                question = (
+                    "请问您要查询哪一类申请的进度？"
+                    if part.clarification_slot == "application_type"
+                    else "请问您指的是前面提到的哪一项业务？"
+                )
+                return True, part.clarification_slot, question
 
         return False, None, None
 

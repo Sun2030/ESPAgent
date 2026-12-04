@@ -29,6 +29,7 @@ from esp_agent.domain.enums import (
 from esp_agent.domain.exceptions import (
     RequestIdempotencyConflictError,
     SessionPermissionError,
+    StaleWorkerTokenError,
     TurnExecutionError,
 )
 from esp_agent.domain.schemas import (
@@ -43,7 +44,7 @@ from esp_agent.ops import RecommendationFilterEngine
 from esp_agent.rag.dual_retriever import (
     DualTrackRetriever,
     PartRetrievalExecution,
-    SearchRoundRecord,
+    restore_retrieval,
 )
 from esp_agent.sse.protocol import (
     SSEFrame,
@@ -55,7 +56,8 @@ from esp_agent.sse.protocol import (
     make_session_frame,
 )
 from esp_agent.understanding import IssueContextManager, UnderstandingNormalizer
-from esp_agent.utils.text_clean import compute_request_hash, strip_manual_section_numbers
+from esp_agent.understanding.normalizer import split_into_atomic_clauses
+from esp_agent.utils.text_clean import compute_request_hash
 from esp_agent.verification import (
     AgentScopeExecutionAdapter,
     DraftAndVerifyAgentPort,
@@ -204,35 +206,65 @@ class CustomerServiceOrchestrator:
                 display_text="正在识别业务场景与关键操作条件...",
             )
 
-            recent_issues = await self._issue_repo.list_recent_issues(
-                session_pk=intake.session_pk,
-                limit=5,
-            )
             dialogue_window = await self._turn_repo.get_recent_dialogue_window(
-                session_pk=intake.session_pk,
-                exclude_message_id=intake.turn.user_message_id,
-                max_messages=6,
+                session_pk=intake.session_pk, exclude_message_id=intake.turn.user_message_id, max_messages=6,
             )
-            understanding = await self._run_understanding(
-                req=req,
-                recent_issues=recent_issues,
-                dialogue_window=dialogue_window,
+            saved = (
+                await self._trace_repo.load_bound_parts(intake.session_pk, turn_id)
+                if intake.is_takeover
+                else []
             )
-
-            part_issue_pairs, issue_ids = await self._issue_context_mgr.bind_parts_for_turn(
-                session_pk=intake.session_pk,
-                turn_id=turn_id,
-                parts=understanding.parts,
-                recent_issues=recent_issues,
-                gateway_role=req.user_role,
-                gateway_permissions=req.permission_points,
-            )
-
-            part_rows = await self._trace_repo.save_parts(
-                session_pk=intake.session_pk,
-                turn_id=turn_id,
-                part_issue_pairs=part_issue_pairs,
-            )
+            # Older releases also wrote the whole parts batch atomically, without a count.
+            legacy_count = len(split_into_atomic_clauses(req.query))
+            if (
+                saved
+                and [row.seq for row, _ in saved] == list(range(1, len(saved) + 1))
+                and all(
+                    row.conditions_json.get("part_count", legacy_count) == len(saved)
+                    for row, _ in saved
+                )
+            ):
+                part_rows = [row for row, _ in saved]
+                understanding = UnderstandingResult(parts=[part for _, part in saved])
+            else:
+                recent_issues = await self._issue_repo.list_recent_issues(
+                    session_pk=intake.session_pk, limit=5
+                )
+                understanding = await self._run_understanding(
+                    req=req, recent_issues=recent_issues, dialogue_window=dialogue_window
+                )
+                existing = {part.seq: (row, part) for row, part in saved}
+                if set(existing) - {p.seq for p in understanding.parts}:
+                    raise ValueError("历史子问与原请求拆分不一致")
+                bound_topics = {part.topic: row.issue_id for row, part in saved}
+                missing = []
+                for idx, part in enumerate(understanding.parts):
+                    if part.seq in existing:
+                        row, bound = existing[part.seq]
+                        if bound.topic != part.topic and bound.question_text != part.question_text:
+                            raise ValueError("历史事项与待恢复子问不一致")
+                        understanding.parts[idx] = bound
+                    else:
+                        if part.topic in bound_topics:
+                            part.target_issue_id = bound_topics[part.topic]
+                        missing.append(part)
+                async with self._turn_repo.worker_transaction(turn_id, worker_token):
+                    pairs, _ = await self._issue_context_mgr.bind_parts_for_turn(
+                        session_pk=intake.session_pk,
+                        turn_id=turn_id,
+                        parts=missing,
+                        recent_issues=recent_issues,
+                        gateway_role=req.user_role,
+                        gateway_permissions=req.permission_points,
+                    )
+                    new_rows = await self._trace_repo.save_parts(
+                        session_pk=intake.session_pk,
+                        turn_id=turn_id,
+                        part_issue_pairs=pairs,
+                        part_count=len(understanding.parts),
+                    )
+                    part_rows = sorted([*(row for row, _ in saved), *new_rows], key=lambda r: r.seq)
+            issue_ids = list(dict.fromkeys(row.issue_id for row in part_rows))
 
             # 若全部子问题均需先澄清关键条件，直接走澄清收尾（澄清发送前同样需过出站校验）
             clarify_parts = [p for p in understanding.parts if p.needs_clarification]
@@ -286,8 +318,39 @@ class CustomerServiceOrchestrator:
             decisions: list[PartRetrievalDecision] = []
             exec_traces: dict[int, PartRetrievalExecution] = {}
 
+            async def checkpoint(seq: int, trace: PartRetrievalExecution, round_no: int) -> None:
+                row = part_row_by_seq[seq]
+                async with self._turn_repo.worker_transaction(turn_id, worker_token):
+                    await self._persist_retrieval(row.id, trace)
+
             for part in executable_parts:
-                exec_trace = await self._retriever.retrieve_and_adjudicate(part)
+                row = part_row_by_seq[part.seq]
+                exec_trace = None
+                previous_max = 0
+                historical_conflicts = []
+                if intake.is_takeover:
+                    (
+                        rounds,
+                        previous_max,
+                        historical_conflicts,
+                    ) = await self._trace_repo.load_search_rounds(
+                        row.id,
+                        part.rewrite_text or part.question_text,
+                    )
+                    if rounds and rounds[-1].round_no == previous_max:
+                        exec_trace = restore_retrieval(
+                            part,
+                            rounds,
+                            row.conditions_json.get("search_checkpoint"),
+                            self._retriever,
+                        )
+                if exec_trace is None:
+                    exec_trace = await self._retriever.retrieve_and_adjudicate(part)
+                    for record in exec_trace.rounds:
+                        record.round_no += previous_max
+                exec_trace.historical_conflicts = historical_conflicts
+                exec_trace.decision.exclude_conflicts(historical_conflicts)
+                await checkpoint(part.seq, exec_trace, exec_trace.rounds[-1].round_no)
                 exec_traces[part.seq] = exec_trace
                 decisions.append(exec_trace.decision)
 
@@ -306,7 +369,13 @@ class CustomerServiceOrchestrator:
                         raw_std,
                         user_raw_query=req.query,
                     )
-                    if not std_ok:
+                    verified = self._rule_verifier.verify_draft_deterministically(
+                        draft_text=clean_std,
+                        user_raw_query=req.query,
+                        executable_parts=[part_by_seq[d.part_seq]],
+                        decisions=[d],
+                    )
+                    if not std_ok or not verified.passed:
                         all_fast_clean = False
                         break
                     if len(decisions) > 1 and d.part_seq in part_by_seq:
@@ -356,6 +425,7 @@ class CustomerServiceOrchestrator:
                     decisions=decisions,
                     exec_traces=exec_traces,
                     on_verifying_stage=_on_enter_verifying,
+                    on_extra_search=checkpoint,
                 )
                 if buffered_out.final_decisions:
                     effective_decisions = buffered_out.final_decisions
@@ -370,40 +440,40 @@ class CustomerServiceOrchestrator:
                 final_answer,
                 user_raw_query=req.query,
             )
+            if outbound_ok and final_reply_kind in (ReplyKind.DIRECT_QA, ReplyKind.COMPOSED_ANSWER):
+                outbound_ok = self._rule_verifier.verify_draft_deterministically(
+                    draft_text=final_answer,
+                    user_raw_query=req.query,
+                    executable_parts=executable_parts,
+                    decisions=effective_decisions,
+                ).passed
             if not outbound_ok:
                 raise RuntimeError("OUTBOUND_FINAL_VERIFY_FAILED")
 
             # 统一落库最终检索轮次与采纳/补充/冲突证据（仅最终轮保存核心依据，不归档中间打回产物）
             decision_by_seq = {d.part_seq: d for d in effective_decisions}
             part_result_updates: dict[int, str] = {}
-            for part in executable_parts:
-                part_db_id = part_row_by_seq[part.seq].id
-                final_dec = decision_by_seq[part.seq]
-                trace = exec_traces[part.seq]
-                total_rounds = len(trace.rounds)
-                for rnd in trace.rounds:
-                    await self._persist_search_round(
-                        part_db_id=part_db_id,
-                        rnd=rnd,
-                        decision=final_dec,
-                        is_final_round=(rnd.round_no == total_rounds),
+            async with self._turn_repo.worker_transaction(turn_id, worker_token):
+                for part in executable_parts:
+                    row = part_row_by_seq[part.seq]
+                    decision = decision_by_seq[part.seq]
+                    trace = exec_traces[part.seq]
+                    trace.decision = decision
+                    await self._persist_retrieval(row.id, trace)
+                    part_result_updates[row.id] = self._resolve_part_result_code(
+                        decision=decision,
+                        turn_reply_kind=final_reply_kind,
+                        used_fast_path=fast_direct_answer is not None,
                     )
-                part_result_updates[part_db_id] = self._resolve_part_result_code(
-                    decision=final_dec,
-                    turn_reply_kind=final_reply_kind,
+                await self._trace_repo.update_part_result_codes(part_result_updates)
+                await self._turn_repo.publish_turn_atomically(
+                    session_pk=intake.session_pk,
+                    turn_id=turn_id,
+                    worker_token=worker_token,
+                    answer_content=final_answer,
+                    reply_kind=final_reply_kind,
+                    strategy_id=final_strategy,
                 )
-
-            await self._trace_repo.update_part_result_codes(part_result_updates)
-
-            # --- 阶段 4：TDSQL 事务级原子落库与 SSE 整轮发布 ---
-            await self._turn_repo.publish_turn_atomically(
-                session_pk=intake.session_pk,
-                turn_id=turn_id,
-                worker_token=worker_token,
-                answer_content=final_answer,
-                reply_kind=final_reply_kind,
-                strategy_id=final_strategy,
-            )
             yield make_message_frame(
                 turn_id=turn_id,
                 reply_kind=final_reply_kind,
@@ -416,6 +486,7 @@ class CustomerServiceOrchestrator:
                 session_pk=intake.session_pk,
                 turn_id=turn_id,
                 req=req,
+                worker_token=worker_token,
                 parts=understanding.parts,
                 decisions=effective_decisions,
                 dialogue_window=dialogue_window,
@@ -431,22 +502,18 @@ class CustomerServiceOrchestrator:
 
         except Exception as exc:
             logger.exception("轮次执行异常: turn_id=%s err=%s", turn_id, exc)
-            if part_rows:
-                try:
+            try:
+                async with self._turn_repo.worker_transaction(turn_id, worker_token):
                     await self._trace_repo.update_part_result_codes(
-                        {
-                            row.id: "error"
-                            for row in part_rows
-                            if getattr(row, "result_code", "") != "clarify"
-                        }
+                        {row.id: "error" for row in part_rows if row.result_code != "clarify"}
                     )
-                except Exception:
-                    pass
-            await self._turn_repo.mark_turn_failed(
-                turn_id=turn_id,
-                worker_token=worker_token,
-                error_code=type(exc).__name__.upper(),
-            )
+                    await self._turn_repo.mark_turn_failed(
+                        turn_id=turn_id,
+                        worker_token=worker_token,
+                        error_code=type(exc).__name__.upper(),
+                    )
+            except StaleWorkerTokenError:
+                logger.info("轮次已接管或发布，忽略失效工作者的失败回写: %s", turn_id)
             yield make_error_frame(
                 code="INTERNAL_TURN_ERROR",
                 message="系统繁忙，暂时无法生成完整指引，请稍后重试或联系人工客服。",
@@ -514,66 +581,48 @@ class CustomerServiceOrchestrator:
         *,
         decision: PartRetrievalDecision,
         turn_reply_kind: ReplyKind,
+        used_fast_path: bool,
     ) -> str:
         """将子问题最终处理结果映射为 `t_agent_part.result_code` 标准枚举编码."""
         if turn_reply_kind == ReplyKind.LIMITED_ANSWER:
             return "limited"
         if turn_reply_kind == ReplyKind.CS_HANDOFF or decision.channel == DispatchChannel.FALLBACK_CHANNEL:
             return "handoff"
-        if turn_reply_kind == ReplyKind.DIRECT_QA or decision.channel == DispatchChannel.FAST_DIRECT_QA:
+        if used_fast_path:
             return "direct_qa"
         return "composed"
 
-    async def _persist_search_round(
-        self,
-        *,
-        part_db_id: int,
-        rnd: SearchRoundRecord,
-        decision: PartRetrievalDecision,
-        is_final_round: bool,
-    ) -> None:
-        std_retained = (
-            [
-                ev
-                for ev in (decision.adopted_evidences + decision.conflict_evidences)
-                if ev.source_kind == rnd.std_result.source_kind
-            ]
-            if is_final_round
-            else []
+    async def _persist_retrieval(self, part_id: int, trace: PartRetrievalExecution) -> None:
+        decision = trace.decision
+        retained = (
+            decision.adopted_evidences
+            + decision.supplementary_evidences
+            + decision.conflict_evidences
         )
-        manual_retained = (
-            [
-                ev
-                for ev in (
-                    decision.adopted_evidences
-                    + decision.supplementary_evidences
-                    + decision.conflict_evidences
+        by_id = {ev.identity: ev for ev in retained}
+        if len(by_id) != len(retained):
+            raise ValueError("同一依据不能多次采纳或同时作为冲突依据")
+        seen = set()
+        for rnd in reversed(trace.rounds):
+            for track in (rnd.std_result, rnd.manual_result):
+                refs = []
+                for ev in track.candidates:
+                    if ev.identity in by_id and ev.identity not in seen:
+                        refs.append(by_id[ev.identity])
+                        seen.add(ev.identity)
+                await self._trace_repo.record_search(
+                    part_id=part_id,
+                    round_no=rnd.round_no,
+                    source_kind=track.source_kind,
+                    route_key=track.route_key,
+                    status=track.status,
+                    error_code=track.error_code,
+                    query_override=rnd.query_override,
+                    retained_evidences=refs,
                 )
-                if ev.source_kind == rnd.manual_result.source_kind
-            ]
-            if is_final_round
-            else []
-        )
-        await self._trace_repo.record_search(
-            part_id=part_db_id,
-            round_no=rnd.round_no,
-            source_kind=rnd.std_result.source_kind,
-            route_key=rnd.std_result.route_key,
-            status=rnd.std_result.status,
-            error_code=rnd.std_result.error_code,
-            query_override=rnd.query_override,
-            retained_evidences=std_retained,
-        )
-        await self._trace_repo.record_search(
-            part_id=part_db_id,
-            round_no=rnd.round_no,
-            source_kind=rnd.manual_result.source_kind,
-            route_key=rnd.manual_result.route_key,
-            status=rnd.manual_result.status,
-            error_code=rnd.manual_result.error_code,
-            query_override=rnd.query_override,
-            retained_evidences=manual_retained,
-        )
+        if by_id.keys() - seen - {e.identity for e in trace.historical_conflicts}:
+            raise ValueError("采纳或冲突依据缺少真实检索轮次")
+        await self._trace_repo.save_search_checkpoint(part_id, decision, trace.rounds[0].round_no)
 
     async def _run_understanding(
         self,
@@ -663,7 +712,10 @@ class CustomerServiceOrchestrator:
                 p.clarification_question or f"请补充「{p.target_object}」的具体条件。"
                 for p in clarify_parts
             )
-        segments.append(self._settings.cs_handoff_guide)
+        guide = self._rule_verifier.verified_handoff(self._settings.cs_handoff_guide)
+        if not guide:
+            raise RuntimeError("NO_VERIFIED_ANSWER_OR_HANDOFF")
+        segments.append(guide)
         return "\n\n".join(segments)
 
     async def _generate_followup_recommendations(
@@ -671,6 +723,7 @@ class CustomerServiceOrchestrator:
         *,
         session_pk: int,
         turn_id: int,
+        worker_token: str,
         req: ChatRequest,
         parts: list[PartExtraction],
         decisions: list[PartRetrievalDecision],
@@ -734,13 +787,14 @@ class CustomerServiceOrchestrator:
             if not filtered:
                 return []
 
-            return await self._ops_repo.record_impressions(
-                session_pk=session_pk,
-                turn_id=turn_id,
-                surface=ImpressionSurface.FOLLOWUP,
-                request_token=f"turn_{turn_id}_followup",
-                items=[(cand.card_id, cand.display_text, cand.basis) for cand in filtered],
-            )
+            async with self._turn_repo.worker_transaction(turn_id, worker_token, published=True):
+                return await self._ops_repo.record_impressions(
+                    session_pk=session_pk,
+                    turn_id=turn_id,
+                    surface=ImpressionSurface.FOLLOWUP,
+                    request_token=f"turn_{turn_id}_followup",
+                    items=[(cand.card_id, cand.display_text, cand.basis) for cand in filtered],
+                )
         except Exception as exc:
             logger.warning("答后推荐过滤登记跳过: turn_id=%s err=%s", turn_id, exc)
             return []

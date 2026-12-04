@@ -9,10 +9,11 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, select, update
 
 from esp_agent.db.engine import TDSQLDatabaseManager
 from esp_agent.db.models import (
@@ -157,6 +158,7 @@ class TurnRepository:
                         session_key=sess.session_key,
                         turn=existing_turn,
                         worker_token=new_token,
+                        is_takeover=True,
                         is_replayed=False,
                     )
 
@@ -262,6 +264,30 @@ class TurnRepository:
                 is_replayed=False,
             )
 
+    @asynccontextmanager
+    async def worker_transaction(
+        self, turn_id: int, worker_token: str, *, published: bool = False
+    ) -> AsyncIterator[None]:
+        """Fence all writes in this stage against concurrent lease takeover."""
+        async with self._db.transaction() as tx:
+            turn = (
+                await tx.execute(
+                    select(AgentTurnORM).where(AgentTurnORM.id == turn_id).with_for_update()
+                )
+            ).scalar_one()
+            now = self._now()
+            if (
+                turn.worker_token != worker_token
+                or turn.state == TurnState.FAILED
+                or (turn.state == TurnState.PUBLISHED) != published
+                or turn.lease_until is None
+                or turn.lease_until < now
+            ):
+                raise StaleWorkerTokenError(f"轮次 {turn_id} 的写入租约已失效")
+            turn.lease_until = now + timedelta(seconds=self._lease_seconds)
+            await tx.flush()
+            yield
+
     async def advance_state(
         self,
         *,
@@ -271,28 +297,12 @@ class TurnRepository:
         strategy_id: str | None = None,
     ) -> None:
         """在短事务中核验 `worker_token` 与有效租约，推进轮次阶段状态并续期租约."""
-        now = self._now()
-        values: dict[str, object] = {
-            "state": new_state.value,
-            "lease_until": now + timedelta(seconds=self._lease_seconds),
-            "updated_at": now,
-        }
-        if strategy_id is not None:
-            values["strategy_id"] = strategy_id
-
-        async with self._db.transaction() as tx:
-            result = await tx.execute(
-                update(AgentTurnORM)
-                .where(
-                    AgentTurnORM.id == turn_id,
-                    AgentTurnORM.worker_token == worker_token,
-                    AgentTurnORM.state != TurnState.PUBLISHED.value,
-                    or_(AgentTurnORM.lease_until.is_(None), AgentTurnORM.lease_until >= now),
-                )
-                .values(**values)
-            )
-            if result.rowcount == 0:
-                raise StaleWorkerTokenError(f"轮次 {turn_id} 的 worker_token 已失效或租约过期，中止推进")
+        async with self.worker_transaction(turn_id, worker_token):
+            async with self._db.transaction() as tx:
+                values = {"state": new_state.value, "updated_at": self._now()}
+                if strategy_id is not None:
+                    values["strategy_id"] = strategy_id
+                await tx.execute(update(AgentTurnORM).where(AgentTurnORM.id == turn_id).values(**values))
 
     async def publish_turn_atomically(
         self,
@@ -305,7 +315,6 @@ class TurnRepository:
         strategy_id: str,
     ) -> int:
         """发送前校验通过后，在同一短事务内锁行核验令牌与租约，原子写入助手正式消息并标为 `published`."""
-        now = self._now()
         reply_msg_id = self._id_gen.next_id()
 
         async with self._db.transaction() as tx:
@@ -318,6 +327,7 @@ class TurnRepository:
                 .with_for_update()
             )
             turn = (await tx.execute(stmt)).scalar_one_or_none()
+            now = self._now()
             if (
                 turn is None
                 or turn.state == TurnState.PUBLISHED.value
@@ -360,6 +370,7 @@ class TurnRepository:
                     AgentTurnORM.id == turn_id,
                     AgentTurnORM.worker_token == worker_token,
                     AgentTurnORM.state != TurnState.PUBLISHED.value,
+                    AgentTurnORM.lease_until >= now,
                 )
                 .values(
                     state=TurnState.FAILED.value,

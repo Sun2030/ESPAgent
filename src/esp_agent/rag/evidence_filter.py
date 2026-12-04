@@ -10,29 +10,80 @@ import re
 from collections.abc import Sequence
 from typing import Literal
 
-from esp_agent.domain.enums import CardLiabilityType, UserRole
-from esp_agent.domain.schemas import BusinessConditions, EvidenceRef, PartExtraction
+from esp_agent.domain.enums import (
+    CardLiabilityType,
+    EvidenceUsageRole,
+    KnowledgeSourceKind,
+    UserRole,
+)
+from esp_agent.domain.schemas import EvidenceRef, PartExtraction
 from esp_agent.understanding.normalizer import detect_action_label
 from esp_agent.understanding.taxonomy import TOPIC_REGISTRY, match_topic_spec
 
 _SECTION_EXTRACT_RE = re.compile(r"(?:第\s*)?(\d+(?:\.\d+)+)\s*(?:章节|节)?")
 
-# 明确否定 vs 明确肯定词组（用于检测同一业务条件下的结论冲突）
-_NEGATIVE_ASSERTIONS: tuple[str, ...] = (
-    "不支持",
-    "无法办理",
-    "不可调整",
-    "不能调整",
-    "无法传输",
-    "仅支持个人承债",
-    "仅适用于国内系统",
+# Verify the requested result against the answer body. A FAQ title alone is insufficient.
+_ACTION_ANSWERS = {
+    "consult_fee_and_discount": r"收费|费用|免费|优惠|减免|[元万]/年|计费|费率",
+    "prepare_materials": r"申请函|协议|签署|盖章|身份证|材料清单|提供.{0,12}(证明|文件)",
+    "integrate_system": r"对接|卡组织数据文件|VCF4|CDF3|eGmis|接口",
+    "effect_time": r"生效|到账|完成时间",
+    "list_status": r"正常|已注销|管制|卡片状态包括",
+    "check_eligibility": r"可以|可在|可通过|允许|支持|适用|不能|不可|无法|仅限|仅能|可调",
+    "explain_rule": r"因为|由于|原因|取决于|需|若|如|权限|仅",
+}
+_STEP_CUE = re.compile(
+    r"可在|在「|进入|点击|登录|打开|选择|通过.{0,18}(菜单|平台|联系)|菜单|页面|路径|填写|签署|发送至|提交至|联系.{0,10}(客户经理|银行|客服)"
 )
-_POSITIVE_ASSERTIONS: tuple[str, ...] = (
-    "支持单位承债卡调整临时额度",
-    "可调整单位承债临时额度",
-    "支持concur",
-    "适用于concur",
-)
+_PROCEDURAL = {"apply", "adjust", "configure", "update", "query", "cancel", "export"}
+
+
+def requested_action(part: PartExtraction) -> str:
+    q = part.question_text
+    for pattern, action in (
+        (r"如何收费|怎么收费|多少钱|费用|计费|费率|优惠|减免", "consult_fee_and_discount"),
+        (
+            r"哪些材料|什么材料|要.{0,3}材料|哪些资料|什么文件|签.{0,4}(协议|申请函)",
+            "prepare_materials",
+        ),
+        (r"何时生效|什么时候.{0,3}生效|多久.{0,4}生效", "effect_time"),
+        (r"哪些状态|什么状态|状态有哪些", "list_status"),
+        (r"为什么|为何|什么原因", "explain_rule"),
+        (r"能否|能不能|是否支持|可以.{0,24}吗|支持.{0,14}吗", "check_eligibility"),
+    ):
+        if re.search(pattern, q):
+            return action
+    return part.action if part.action != "consult" else detect_action_label(q)
+
+
+def covers_requested_action(part: PartExtraction, answer: str) -> bool:
+    action = requested_action(part)
+    if action == "consult_fee_and_discount" and not re.search(r"优惠|减免", part.question_text):
+        return bool(
+            re.search(
+                r"(?:按|每).{0,10}(?:收费|计费)|免费(?!申请函)|收费标准|费用为|年费|免收|[元万]/年|元|费率|不收费|收费.{0,6}(?:未|待).{0,6}(?:核实|确认)",
+                answer,
+            )
+        )
+    if action in _PROCEDURAL:
+        # A capability statement containing only the word "页面" is not an instruction.
+        return bool(
+            _STEP_CUE.search(answer)
+            and re.search(
+                r"进入|点击|登录|打开|选择|通过|在.{1,20}(?:查看|操作|申请|设置|调整|修改)|填写|签署|提交至|联系|寄送|勾选",
+                answer,
+            )
+        )
+    pattern = _ACTION_ANSWERS.get(action)
+    return bool(re.search(pattern, answer, re.I)) if pattern else bool(answer.strip())
+
+
+def mentions_target(part: PartExtraction, text: str) -> bool:
+    spec = _find_spec_by_topic(part.topic)
+    terms = [part.target_object, *(spec.keywords if spec else ())]
+    if part.topic == "card_cancel" and "注销" in text:
+        return True
+    return any(t and t.lower() in text.lower() for t in terms)
 
 
 def enrich_evidence_metadata(ev: EvidenceRef) -> EvidenceRef:
@@ -58,26 +109,31 @@ def enrich_evidence_metadata(ev: EvidenceRef) -> EvidenceRef:
             kw in combined_text
             for kw in ("仅限授权人", "仅授权人", "授权人用户可", "由公司授权人操作")
         ) and "普通用户" not in combined_text
-        only_ord = "普通用户发起" in combined_text and "授权人" not in combined_text
+        only_ord = any(kw in combined_text for kw in ("普通用户发起", "仅普通用户", "仅限普通用户")) and "授权人" not in combined_text
         if only_auth:
             conds.user_role = UserRole.AUTHORIZER
         elif only_ord:
             conds.user_role = UserRole.ORDINARY
 
     if conds.is_group_customer is None:
-        has_group = any(kw in combined_text for kw in ("集团型", "关联公司", "成员公司", "子公司"))
-        has_single = "单家公司" in combined_text
+        group_text = re.sub(r"非集团(?:型|客户)?", "", combined_text)
+        has_group = any(
+            kw in group_text for kw in ("集团型", "集团客户", "关联公司", "成员公司", "子公司")
+        )
+        has_single = any(kw in combined_text for kw in ("单家公司", "非集团"))
         if has_group and not has_single:
             conds.is_group_customer = True
         elif has_single and not has_group:
             conds.is_group_customer = False
 
     if conds.has_approval_flow is None:
-        has_flow_true = any(kw in combined_text for kw in ("已设置复核", "配置了审批", "启用复核流程后"))
-        has_flow_false = any(kw in combined_text for kw in ("未设置复核", "未配置审批", "未启用复核流程时"))
-        if has_flow_true and not has_flow_false:
+        # A late branch in a general guide is not a restriction on the entire chapter.
+        scope = ev.title + "\n" + re.split(r"[。；;]", ev.snippet, maxsplit=1)[0]
+        enabled = r"(?:已配置|配置了|已设置|已启用)(?:审批|复核)"
+        disabled = r"(?:未配置|未设置|未启用)(?:审批|复核)"
+        if re.search(enabled, scope) and not re.search(disabled, combined_text):
             conds.has_approval_flow = True
-        elif has_flow_false and not has_flow_true:
+        elif re.search(disabled, scope) and not re.search(enabled, combined_text):
             conds.has_approval_flow = False
 
     return ev.model_copy(
@@ -155,69 +211,77 @@ def is_wrong_business_distractor(part: PartExtraction, ev: EvidenceRef) -> bool:
 
 def is_condition_compatible_for_direct_qa(part: PartExtraction, std_ev: EvidenceRef) -> bool:
     """严格核验标准问答切片是否满足「直出快通道」的动作一致性与条件完全匹配要求."""
-    if part.user_uncertain:
+    if part.user_uncertain or not part.target_object or std_ev.entry_id.startswith(("unknown", "content-sha256:")):
         # 用户回复“不清楚”时需组合各分支自查路径，不走单一口径快通道直出
         return False
 
-    combined = f"{std_ev.title} {std_ev.snippet}"
-    # 1. 核对核心动作一致性：如用户问“怎么收费”，不能拿只讲“怎么对接系统”的标准问答直出
-    if std_ev.title:
-        ev_action = detect_action_label(std_ev.title)
-        if (
-            part.action != "consult"
-            and ev_action != "consult"
-            and part.action != ev_action
-            and part.target_object not in std_ev.title
+    text = f"{std_ev.title} {std_ev.snippet}"
+    if std_ev.route_key != part.domain_route or not mentions_target(part, text):
+        return False
+    if not covers_requested_action(part, std_ev.snippet):
+        return False
+    title_action = detect_action_label(std_ev.title)
+    action = requested_action(part)
+    if action in _PROCEDURAL and title_action in _PROCEDURAL and title_action != action:
+        return False
+    result_verbs = {
+        "adjust": "调整|调额|调高|设置额度",
+        "apply": "申请|签署|开通|提交|寄送",
+        "update": "修改|编辑|更改|重置|维护|更新|保存|设置新",
+        "cancel": "注销|销卡",
+        "export": "导出|下载",
+        "configure": "配置|设置|保存",
+        "query": "查询|查看|筛选|展示",
+    }
+    if action in result_verbs and not re.search(result_verbs[action], std_ev.snippet):
+        return False
+
+    p, e = part.known_conditions, std_ev.applicable_conditions
+    for name, unspecified in (
+        ("liability_type", CardLiabilityType.UNKNOWN),
+        ("user_role", UserRole.UNKNOWN),
+        ("is_group_customer", None),
+        ("has_approval_flow", None),
+    ):
+        required = getattr(e, name)
+        if required != unspecified and getattr(p, name) != required:
+            return False
+    return set(e.permission_points).issubset(p.permission_points)
+
+
+def scope_evidence_for_answer(part: PartExtraction, ev: EvidenceRef, text: str) -> str:
+    """Attach restricted applicability before publishing a verbatim excerpt."""
+    conditions = enrich_evidence_metadata(ev).applicable_conditions
+    p = part.known_conditions
+    labels = []
+    for name, unknown, names in (
+        (
+            "user_role",
+            UserRole.UNKNOWN,
+            {UserRole.AUTHORIZER: "授权人", UserRole.ORDINARY: "普通用户"},
+        ),
+        (
+            "liability_type",
+            CardLiabilityType.UNKNOWN,
+            {CardLiabilityType.PERSONAL: "个人承债卡", CardLiabilityType.CORPORATE: "单位承债卡"},
+        ),
+        ("is_group_customer", None, {True: "集团型客户", False: "非集团型客户"}),
+        ("has_approval_flow", None, {True: "已配置审批流程", False: "未配置审批流程"}),
+    ):
+        bound, wanted = getattr(conditions, name), getattr(p, name)
+        if bound == unknown:
+            continue
+        if wanted != unknown and bound != wanted:
+            return ""
+        if wanted == unknown:
+            labels.append(names[bound])
+    if conditions.permission_points:
+        if p.permission_points and not set(conditions.permission_points).issubset(
+            p.permission_points
         ):
-            return False
-
-    p_cond = part.known_conditions
-    e_cond = std_ev.applicable_conditions
-
-    # 2. 核对卡片承债类型（如用户明确问“单位承债卡”，不能直接把仅写“个人承债卡操作步骤”的话术当直出答案）
-    if (
-        p_cond.liability_type != CardLiabilityType.UNKNOWN
-        and e_cond.liability_type != CardLiabilityType.UNKNOWN
-        and p_cond.liability_type != e_cond.liability_type
-    ):
-        # 除非该标准问答本身就是在回答“单位承债卡是否支持...”的规则判定话术
-        if "单位承债" not in combined and "公司承债" not in combined:
-            return False
-
-    # 3. 核对用户角色（如用户明确问“普通用户”，不能用“仅限授权人”且未说明普通用户限制的操作话术盲目直出）
-    if (
-        p_cond.user_role != UserRole.UNKNOWN
-        and e_cond.user_role != UserRole.UNKNOWN
-        and p_cond.user_role != e_cond.user_role
-    ):
-        if "普通用户" not in combined or "授权人" not in combined:
-            return False
-
-    # 4. 核对集团 vs 单家公司
-    if (
-        p_cond.is_group_customer is not None
-        and e_cond.is_group_customer is not None
-        and p_cond.is_group_customer != e_cond.is_group_customer
-    ):
-        return False
-
-    # 5. 核对审批流配置状态
-    if (
-        p_cond.has_approval_flow is not None
-        and e_cond.has_approval_flow is not None
-        and p_cond.has_approval_flow != e_cond.has_approval_flow
-    ):
-        return False
-
-    # 6. 核对权限资源点（方案 3.3：承债类型、角色、权限资源点完全匹配才可直出）
-    if (
-        p_cond.permission_points
-        and e_cond.permission_points
-        and not set(e_cond.permission_points).issubset(set(p_cond.permission_points))
-    ):
-        return False
-
-    return True
+            return ""
+        labels.append("具备权限 " + "、".join(conditions.permission_points))
+    return ("适用条件为" + "、".join(labels) + "。" if labels else "") + text
 
 
 def filter_candidates_for_part(
@@ -233,7 +297,11 @@ def filter_candidates_for_part(
 
     for raw_ev in candidates:
         ev = enrich_evidence_metadata(raw_ev)
-        if is_wrong_business_distractor(part, ev):
+        if (
+            ev.route_key != part.domain_route
+            or not ev.snippet.strip()
+            or is_wrong_business_distractor(part, ev)
+        ):
             rejected.append(ev)
             continue
 
@@ -244,15 +312,17 @@ def filter_candidates_for_part(
             p_liab != CardLiabilityType.UNKNOWN
             and e_liab != CardLiabilityType.UNKNOWN
             and p_liab != e_liab
-            and "单位承债" not in ev.snippet
-            and part.action != "check_eligibility"
+            and requested_action(part) != "check_eligibility"
         ):
             rejected.append(ev)
             continue
 
         valid.append(ev)
 
-    return valid, rejected
+    unique = {}
+    for ev in sorted(valid, key=lambda candidate: -candidate.score):
+        unique.setdefault(ev.identity, ev)
+    return list(unique.values()), rejected
 
 
 ConflictKind = Literal["none", "condition_branch", "direct_conflict"]
@@ -264,48 +334,75 @@ def detect_cross_source_conflict(std_ev: EvidenceRef, manual_ev: EvidenceRef) ->
     m_cond = manual_ev.applicable_conditions
 
     # 若两者的适用角色或审批配置本就不同（如一个讲授权人直接生效，一个讲普通用户需复核），属于按条件分情况作答
-    role_differs = (
-        s_cond.user_role != UserRole.UNKNOWN
-        and m_cond.user_role != UserRole.UNKNOWN
-        and s_cond.user_role != m_cond.user_role
-    )
-    flow_differs = (
-        s_cond.has_approval_flow is not None
-        and m_cond.has_approval_flow is not None
-        and s_cond.has_approval_flow != m_cond.has_approval_flow
-    )
-    group_differs = (
-        s_cond.is_group_customer is not None
-        and m_cond.is_group_customer is not None
-        and s_cond.is_group_customer != m_cond.is_group_customer
-    )
-    if role_differs or flow_differs or group_differs:
-        return "condition_branch"
+    for name, unspecified in (
+        ("user_role", UserRole.UNKNOWN),
+        ("has_approval_flow", None),
+        ("is_group_customer", None),
+        ("liability_type", CardLiabilityType.UNKNOWN),
+    ):
+        left, right = getattr(s_cond, name), getattr(m_cond, name)
+        if left != unspecified and right != unspecified and left != right:
+            # An explicit exclusive eligibility rule also makes a claim about the other card type.
+            if name == "liability_type" and any(re.search(r"(?:仅|只)支持(?:个人|单位|公司)承债", ev.snippet)
+                                                for ev in (std_ev, manual_ev)):
+                continue
+            return "condition_branch"
 
-    s_text = std_ev.snippet.lower()
-    m_text = manual_ev.snippet.lower()
+    def claims(ev: EvidenceRef) -> dict[tuple[str, str], set[bool]]:
+        result: dict[tuple[str, str], set[bool]] = {}
+        for clause in re.split(r"[。；;\n]", ev.snippet.lower()):
+            scope = ""
+            if re.search(r"(未|无|没)(?:设置|配置|启用)?(?:复核|审批)", clause):
+                scope = "no_flow"
+            elif re.search(r"(?:若|如|已)(?:企业)?(?:已)?(?:设置|配置|启用)(?:复核|审批)", clause):
+                scope = "flow"
+            for only_type, other_type in (("个人承债", "单位承债"), ("单位承债", "个人承债")):
+                if re.search(r"(?:仅|只)支持" + only_type, clause):
+                    result.setdefault((other_type, scope), set()).add(False)
+            for subject in ("concur", "实时同步", "单位承债", "个人承债", "国内系统"):
+                if subject in clause:
+                    # 一个支持谓词仅支配它所在的短句。
+                    for item in re.split(r"[，,、]|但|而", clause):
+                        if subject in item and re.search(
+                            r"支持|适用|可调整|可办理|无法|不能", item
+                        ):
+                            negative = re.search(r"不支持|不适用|不可|不能|无法", item)
+                            result.setdefault((subject, scope), set()).add(not bool(negative))
+            if re.search(r"(?:立即|实时|即时)生效|无需.{0,5}(审批|复核)", clause):
+                result.setdefault(("approval", scope), set()).add(False)
+            if re.search(
+                r"(?:需经?|须待?|待).{0,12}(审批|复核)|(?:审批|复核)(?:通过)?后.{0,5}生效", clause
+            ) and not re.search(r"无需|不需|不必", clause):
+                result.setdefault(("approval", scope), set()).add(True)
+        return result
 
-    # 冲突模式 1：生效时效直接冲突——手册片面断言“实时生效/立即生效”（无审批/复核前提），而标准问答明确“需复核/审批通过后生效”
-    manual_unconditional_immediate = (
-        ("实时生效" in m_text or "立即生效" in m_text)
-        and "审批" not in m_text
-        and "复核" not in m_text
-    )
-    std_requires_approval = any(
-        kw in s_text for kw in ("需经复核", "需审批通过后生效", "须待审批", "复核后方可生效", "审批流")
-    )
-    if manual_unconditional_immediate and std_requires_approval:
-        return "direct_conflict"
-
-    # 冲突模式 2：准入/支持性正反直接矛盾（如一方写“不支持/无法办理/仅支持个人承债”，另一方写“支持单位承债/可办理”）
-    s_neg = any(neg in s_text for neg in _NEGATIVE_ASSERTIONS)
-    m_pos = any(pos in m_text for pos in _POSITIVE_ASSERTIONS)
-    s_pos = any(pos in s_text for pos in _POSITIVE_ASSERTIONS)
-    m_neg = any(neg in m_text for neg in _NEGATIVE_ASSERTIONS)
-    if (s_neg and m_pos) or (s_pos and m_neg):
-        return "direct_conflict"
-
+    manual_claims = claims(manual_ev)
+    for (subject, scope), left in claims(std_ev).items():
+        for (other, other_scope), right in manual_claims.items():
+            if subject == other and (scope == other_scope or not scope or not other_scope):
+                if left.isdisjoint(right):
+                    return "direct_conflict"
     return "none"
+
+
+def adjudicate_conflicts(
+    candidates: Sequence[EvidenceRef],
+) -> tuple[list[EvidenceRef], list[EvidenceRef], list[EvidenceRef], bool]:
+    """Compare every manual with every relevant ruling before selection, including during repairs."""
+    standards = [e for e in candidates if e.source_kind == KnowledgeSourceKind.STANDARD_QA]
+    manuals = [e for e in candidates if e.source_kind == KnowledgeSourceKind.USER_MANUAL]
+    winners, compatible, rejected = {}, [], []
+    branch = False
+    for manual in manuals:
+        results = [(s, detect_cross_source_conflict(s, manual)) for s in standards]
+        ruling = [s for s, result in results if result == "direct_conflict"]
+        if ruling:
+            winners.update((s.identity, s) for s in ruling)
+            rejected.append(manual.model_copy(update={"usage_role": EvidenceUsageRole.CONFLICT}))
+        else:
+            compatible.append(manual)
+            branch |= any(result == "condition_branch" for _, result in results)
+    return list(winners.values()), compatible, rejected, branch
 
 
 _ACTION_DISPLAY_MAP: dict[str, str] = {

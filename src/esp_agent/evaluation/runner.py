@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from esp_agent.domain.enums import RepairAction
 from esp_agent.domain.schemas import VerificationVerdict
 from esp_agent.evaluation.golden_dataset import (
     build_golden_m1_samples,
@@ -15,7 +14,7 @@ from esp_agent.evaluation.metrics import QualityMetricsCalculator
 from esp_agent.evaluation.schemas import MetricRatio
 from esp_agent.rag import DualTrackRetriever
 from esp_agent.understanding import UnderstandingNormalizer
-from esp_agent.verification import GenerationVerificationPipeline
+from esp_agent.verification import DraftAndVerifyAgentPort, GenerationVerificationPipeline
 
 
 class _NullRetrievalStub:
@@ -23,7 +22,7 @@ class _NullRetrievalStub:
         raise NotImplementedError
 
 
-class _PassSemanticPortStub:
+class _UnavailableReviewer:
     async def stream_draft_to_buffer(
         self, *, user_raw_query: str, prompt_payload: str
     ) -> tuple[str, list[str]]:
@@ -32,17 +31,17 @@ class _PassSemanticPortStub:
 
     async def run_semantic_review(self, *, verify_payload: str) -> VerificationVerdict:
         del verify_payload
-        return VerificationVerdict(passed=True, action=RepairAction.PASS)
+        return VerificationVerdict.unavailable()
 
 
 class EvaluationRunner:
     """执行方案第五章指标 1~5 离线隔离基准测试."""
 
-    def __init__(self) -> None:
+    def __init__(self, reviewer: DraftAndVerifyAgentPort | None = None) -> None:
         self._normalizer = UnderstandingNormalizer()
         self._retriever = DualTrackRetriever(_NullRetrievalStub())  # type: ignore[arg-type]
         self._verify_pipeline = GenerationVerificationPipeline(
-            agent_port=_PassSemanticPortStub()
+            agent_port=reviewer or _UnavailableReviewer()
         )
 
     async def run_golden_17_suite(
@@ -116,6 +115,7 @@ class EvaluationRunner:
                 m5_records.append((pair, g_verdict, b_verdict))
             m5_diag = QualityMetricsCalculator.evaluate_m5_verifier_contrast(m5_records)
             metrics_out.append(m5_diag.ratio)
+            diagnostics["m5_undecided_ids"] = m5_diag.undecided_ids
             diagnostics["m5_missed_bad_ids"] = m5_diag.missed_bad_ids
             diagnostics["m5_false_alarm_good_ids"] = m5_diag.false_alarm_good_ids
 

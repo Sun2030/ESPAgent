@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .enums import (
     CardLiabilityType,
@@ -19,7 +19,6 @@ from .enums import (
     EvidenceUsageRole,
     FeedbackScope,
     FeedbackValue,
-    ImpressionSurface,
     KnowledgeDomainRoute,
     KnowledgeSourceKind,
     RepairAction,
@@ -142,6 +141,7 @@ class EvidenceRef(BaseModel):
     source_kind: KnowledgeSourceKind = Field(description="知识源类型：标准问答库 / 用户操作手册")
     route_key: KnowledgeDomainRoute = Field(description="业务知识域")
     entry_id: str = Field(description="知识条目不可变 ID")
+    version: str | None = Field(default=None, description="知识库提供的原文版本")
     title: str = Field(default="", description="标准问句或手册章节标题")
     section_locator: str | None = Field(
         default=None,
@@ -151,6 +151,10 @@ class EvidenceRef(BaseModel):
     score: float = Field(default=0.0, description="检索相关性得分")
     applicable_conditions: BusinessConditions = Field(default_factory=BusinessConditions)
     usage_role: EvidenceUsageRole = Field(default=EvidenceUsageRole.ADOPTED)
+
+    @property
+    def identity(self) -> tuple[str, str, str, str | None]:
+        return self.source_kind.value, self.route_key.value, self.entry_id, self.version
 
 
 class SingleTrackSearchResult(BaseModel):
@@ -182,15 +186,36 @@ class PartRetrievalDecision(BaseModel):
         description="部分覆盖时明确指出的规则或步骤缺口说明",
     )
 
+    def exclude_conflicts(self, previous: list[EvidenceRef]) -> None:
+        blocked = {e.identity: e for e in previous + self.conflict_evidences}
+        self.conflict_evidences = list(blocked.values())
+        self.adopted_evidences = [e for e in self.adopted_evidences if e.identity not in blocked]
+        self.supplementary_evidences = [
+            e for e in self.supplementary_evidences if e.identity not in blocked
+        ]
+        if blocked and self.channel == DispatchChannel.FAST_DIRECT_QA:
+            self.channel = DispatchChannel.REGULAR_COMPOSE
+            self.direct_standard_answer = None
+
 
 # ==============================================================================
 # 3. 服务端缓冲生成与分层校验结构
 # ==============================================================================
+class ClaimSupport(BaseModel):
+    part_seq: int = Field(ge=1)
+    claim: str = Field(min_length=1)
+    entry_id: str = Field(min_length=1)
+    quote: str = Field(min_length=1)
+
+
 class VerificationVerdict(BaseModel):
     """发送前分层校验（规则预检 + 按需语义复核）裁决结果."""
 
-    passed: bool = Field(description="是否通过发送前校验")
-    action: RepairAction = Field(default=RepairAction.PASS, description="下一步修复或放行动作")
+    model_config = ConfigDict(revalidate_instances="always")
+
+    claim_support: list[ClaimSupport] = Field(default_factory=list)
+    passed: bool = Field(strict=True, description="是否通过发送前校验")
+    action: RepairAction = Field( description="下一步修复或放行动作")
     violated_rules: list[str] = Field(
         default_factory=list,
         description="命中的确定性违规项（如 leaked_section_no / copied_example_amount / missing_approval_premise）",
@@ -199,6 +224,22 @@ class VerificationVerdict(BaseModel):
         default="",
         description="供局部重写或重选证据使用的具体修正指令",
     )
+
+    @model_validator(mode="after")
+    def consistent_decision(self) -> VerificationVerdict:
+        if self.passed != (self.action == RepairAction.PASS) or (
+            self.passed and self.violated_rules
+        ):
+            raise ValueError("放行须同时明确通过、动作为 pass 且无未解决违规")
+        return self
+
+    @classmethod
+    def unavailable(cls) -> VerificationVerdict:
+        return cls(
+            passed=False,
+            action=RepairAction.DEGRADE_FALLBACK,
+            violated_rules=["invalid_semantic_verdict"],
+        )
 
 
 class RecommendedItem(BaseModel):
@@ -219,6 +260,7 @@ class TurnIntakeOutcome(BaseModel):
     session_key: str
     turn: Any
     worker_token: str | None = None
+    is_takeover: bool = False
     is_replayed: bool = False
     replayed_answer: str | None = None
     replayed_issue_ids: list[int] = Field(default_factory=list)

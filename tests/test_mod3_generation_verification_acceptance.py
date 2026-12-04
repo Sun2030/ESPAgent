@@ -60,11 +60,25 @@ class _ScriptedAgentPort:
         return text, []
 
     async def run_semantic_review(self, *, verify_payload: str) -> VerificationVerdict:
-        del verify_payload
+        payload = json.loads(verify_payload)
         self.verifier_calls += 1
         if self._verdicts:
             return self._verdicts.popleft()
-        return VerificationVerdict(passed=True, action=RepairAction.PASS)
+        quote = next(
+            (
+                ev
+                for d in payload["evidence_by_part"]
+                for ev in d["adopted_evidences"]
+                if ev["entry_id"] == "man_5_2"
+            ),
+            None,
+        )
+        support = [
+            dict(part_seq=1, claim=c["claim"], entry_id=quote["entry_id"], quote=quote["snippet"])
+            for c in payload["claims_to_verify"]
+            if quote
+        ]
+        return VerificationVerdict(passed=True, action=RepairAction.PASS, claim_support=support)
 
 
 class _SimpleRetrievalStub:
@@ -257,7 +271,7 @@ class Module3GenerationVerificationAcceptanceTest(unittest.IsolatedAsyncioTestCa
         """验收项 3：证据正确但遗漏审批前提时，走 PARTIAL_REWRITE 局部重写，不重跑检索."""
         bad_first = "进入业务办理-调整临时额度页面提交后实时生效。"
         repaired_second = (
-            "进入「业务办理-调整临时额度」页面提交申请；"
+            "个人承债商务卡可进入「业务办理-调整临时额度」页面提交申请；"
             "若企业已配置复核审批流须待审批通过后生效，未配置审批流时授权人提交实时生效。"
         )
         port = _ScriptedAgentPort([bad_first, repaired_second])

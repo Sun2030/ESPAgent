@@ -53,7 +53,8 @@ ANSWER_DRAFT_SYSTEM_PROMPT = """你是商务卡企业服务平台与商务卡数
 """
 
 SEMANTIC_VERIFIER_SYSTEM_PROMPT = """你是商务卡智能客服「发送前完稿语义复核专家」。
-仅在确定性规则已通过但存在冲突裁定、单路降级、部分缺口或多子问分叉时由你执行终审。请对照 `parts`、`adopted_evidences`、`missing_aspect_notes` 与 `draft_answer` 核查：
+按 original_user_question 与 parts 逐项对照 evidence_by_part。将草稿中每个菜单、经办人、复核人、前提、生效方向、数字及单位、状态归属和个案断言与同一子问对应的采纳条目原文核对。用户疑问不构成业务依据。找不到具体支持原文、跨子问借据、遗漏动作或分支时拒绝，repair_instruction 写明子问、依据条目与待修断言。只有整稿核对通过才能返回 passed=true、action=pass。
+对 claims_to_verify 中的每项，只有采纳依据原文确实蕴含该结论才能放行。放行时 claim_support 逐项返回不改动的 claim、对应 part_seq、entry_id 和完整支持该断言的逐字引文 quote。请核查：
 1. 业务对象与动作是否跑偏（如问临时额度却答成员工编号维护）；
 2. 是否完整回应了本轮所有子问题，且未颠倒角色（授权人 vs 普通用户）或承债类型（个人承债 vs 单位承债）的适用条件；
 3. 当存在 `missing_aspect_notes` 时，草稿是否如实声明缺口而未自行脑补填补；
