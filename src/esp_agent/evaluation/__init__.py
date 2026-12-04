@@ -1,11 +1,9 @@
-"""质量度量体系（全 8 项核心指标）与 17 组黄金基准集导出."""
+"""质量度量体系（全 8 项核心指标）、外部评测集加载器与评测运行器导出."""
 
-from .golden_dataset import (
-    GOLDEN_17_QA_CASES,
-    GoldenQACase,
-    build_golden_m1_samples,
-    build_golden_m2_and_m3_records,
-    build_golden_m4_and_m5_samples,
+from .dataset_loader import (
+    BUILTIN_MECHANISM_SMOKE_URI,
+    build_mechanism_smoke_dataset,
+    load_benchmark_dataset,
 )
 from .metrics import QualityMetricsCalculator
 from .runner import EvaluationRunner
@@ -17,7 +15,11 @@ from .schemas import (
     FirstDraftEvalSample,
     IssueFeedbackVersionRecord,
     IssueWindowSample,
+    M2IsolatedRecord,
+    M3IsolatedRecord,
+    M4IsolatedRecord,
     MetricRatio,
+    OfflineBenchmarkDataset,
     OfflineEvalTriggerRequest,
     OnlineTurnAuditSample,
     UnderstandingEvalSample,
@@ -26,24 +28,26 @@ from .schemas import (
 )
 
 __all__ = [
+    "BUILTIN_MECHANISM_SMOKE_URI",
     "EvaluationRunner",
     "EvidenceRecallEvalSample",
     "EvidenceSelectionEvalSample",
     "ExpectedPartGold",
     "FailureDistributionReport",
     "FirstDraftEvalSample",
-    "GOLDEN_17_QA_CASES",
-    "GoldenQACase",
     "IssueFeedbackVersionRecord",
     "IssueWindowSample",
+    "M2IsolatedRecord",
+    "M3IsolatedRecord",
+    "M4IsolatedRecord",
     "MetricRatio",
+    "OfflineBenchmarkDataset",
     "OfflineEvalTriggerRequest",
     "OnlineTurnAuditSample",
     "QualityMetricsCalculator",
     "UnderstandingEvalSample",
     "VerifierContrastDiagnostics",
     "VerifierContrastPairSample",
-    "build_golden_m1_samples",
-    "build_golden_m2_and_m3_records",
-    "build_golden_m4_and_m5_samples",
+    "build_mechanism_smoke_dataset",
+    "load_benchmark_dataset",
 ]

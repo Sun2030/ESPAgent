@@ -27,8 +27,8 @@ ESPAgent/
 │   ├── db/                              # TDSQL 异步连接池、9 张表 ORM 模型与毫秒级短事务仓储层
 │   ├── sse/                             # 阶段进度实时保活 + 校验落库后整轮正文发布 SSE 帧协议
 │   ├── api/                             # 对外 HTTP 路由层（健康检查、主对话、推荐题池管控、双层评价）
-│   └── evaluation/                      # 全 8 项核心指标计算器、17 组实测黄金基准集与离线评测 Runner (/evaluate/run)
-└── tests/                               # 骨架与四大核心功能模块全量自动化验收测试套件（33 项测试）
+│   └── evaluation/                      # 全 8 项核心指标计算器、外部经审核 JSON/JSONL 评测集加载器与离线评测 Runner (/evaluate/run)
+└── tests/                               # 骨架、四大核心功能模块与全链路设计合规 E2E 自动化验收套件
 ```
 
 ---
@@ -39,7 +39,7 @@ ESPAgent/
 | :--- | :--- |
 | **被表面词带偏（问“员工的临额”答成“员工编号管理”）** | [`UnderstandingNormalizer`](src/esp_agent/understanding/normalizer.py) 剥离定语强校准核心对象 + [`evidence_filter.py`](src/esp_agent/rag/evidence_filter.py) 剔除异业务切片 + 首轮落空自动触发 `round_no=2` 定向重检 |
 | **混淆状态概念、缺乏依据时自行脑补“挂失/冻结”** | 选据层剔除纯工单流转切片；[`LayeredRuleVerifier`](src/esp_agent/verification/rule_verifier.py) 确定性拦截无出处状态词与“按常规逻辑推测”套话 |
-| **照抄手册静态示例金额（10,000元/0%）、审批前提后置** | 原文数值对账 + 静态示例黑名单 + 75 字紧邻度核查强制将审批复核前提紧贴“实时生效”同句输出 |
+| **照抄手册静态示例金额（如账户额度/使用率）、审批前提后置** | 原文数值对账 + 泛化静态账户数值拦截 + 75 字紧邻度核查强制将审批复核前提紧贴“实时生效”同句输出 |
 | **边吐字边直推前端，错答无法撤回** | [`GenerationVerificationPipeline`](src/esp_agent/verification/pipeline.py) 服务端缓冲流式生成，经规则优先 + 疑难按需复核及靶向修复，TDSQL 原子落库后再整轮 SSE 下发 |
 | **全局单例耦合、明文密码硬编码、`<think>` 正则失效** | Lifespan 容器管理、全环境变量 `SecretStr` 注入、每轮无共享状态 `Agent` 实例、双重 `<think>` 与章节号脱敏 |
 
@@ -54,7 +54,7 @@ ESPAgent/
    pip install -e ".[dev]"
    uvicorn esp_agent.main:app --host 0.0.0.0 --port 8080 --reload
    ```
-4. **运行全量自动化验收测试（含 17 组实测问答黄金基准集）**：
+4. **运行全量自动化验收测试（含外部经审核评测集加载与机制冒烟测试）**：
    ```bash
    PYTHONPATH=src python3 -m unittest discover -s tests -v
    ```

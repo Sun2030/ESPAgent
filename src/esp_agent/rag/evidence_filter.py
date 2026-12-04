@@ -138,11 +138,12 @@ def is_wrong_business_distractor(part: PartExtraction, ev: EvidenceRef) -> bool:
         ):
             return True
 
-    # 2. 防状态概念混淆（实测痛点 2）：问“员工与卡片页面的卡片有哪些状态”时，
+    # 2. 防状态概念混淆（方案痛点 2）：问“员工与卡片页面的卡片有哪些状态”时，
     # 剔除仅描述“调额申请单审批中/处理中”而不涉及卡片自身状态的流程切片
     if part.topic == "card_query_and_status" and "状态" in part.question_text:
         mentions_card_status = any(
-            kw in combined for kw in ("卡片状态", "已注销", "管制状态", "员工与卡片")
+            kw in combined
+            for kw in ("卡片状态", "卡片列表", "员工与卡片", "状态说明", "状态栏")
         )
         only_workflow_status = any(
             kw in combined for kw in ("案件提交成功后", "进入审批流程", "待办案件")

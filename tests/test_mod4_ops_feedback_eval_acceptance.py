@@ -1,10 +1,13 @@
-"""模块四（推荐题池管控过滤、双层评价联动分诊、线上指标 6~8 及 17 组实测问答黄金基准集）全量验收测试套件."""
+"""模块四（推荐题池管控过滤、双层评价联动分诊、线上指标 6~8 与外部经审核评测集加载运行）全量验收测试套件."""
 
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from esp_agent.domain.enums import (
@@ -27,12 +30,14 @@ from esp_agent.domain.schemas import (
     PartRetrievalDecision,
 )
 from esp_agent.evaluation import (
+    BUILTIN_MECHANISM_SMOKE_URI,
     EvaluationRunner,
-    GOLDEN_17_QA_CASES,
     IssueFeedbackVersionRecord,
     IssueWindowSample,
     OnlineTurnAuditSample,
     QualityMetricsCalculator,
+    build_mechanism_smoke_dataset,
+    load_benchmark_dataset,
 )
 from esp_agent.ops import (
     CardVerificationSpec,
@@ -61,7 +66,7 @@ class _FakeCard:
 
 
 class Module4OpsFeedbackEvalAcceptanceTest(unittest.IsolatedAsyncioTestCase):
-    """对齐一期方案第三章第 1/5/6 节、第五章全 8 项指标与 17 道实测样本的最终验收测试."""
+    """对齐一期方案第三章第 1/5/6 节、第四章第 4 节及第五章全 8 项指标的最终验收测试."""
 
     def test_ac1_card_publish_gate_and_lifecycle_transitions(self) -> None:
         """验收项 1：推荐题卡必须绑定知识依据且通过「标准问+同义问+易混问」三项核验才允许上架."""
@@ -351,33 +356,75 @@ class Module4OpsFeedbackEvalAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已评价数 / 可评价总数 = 2 / 3", m7.note or "")
         self.assertIn("未评价(结果未知)=1", m7.note or "")
 
-    async def test_ac5_golden_17_real_world_qa_end_to_end_benchmark(self) -> None:
-        """验收项 5：运行《问答完整版.md》全部 17 道实测问答黄金基准集，验证离线指标 1~5 全量 100% 通过."""
-        self.assertEqual(len(GOLDEN_17_QA_CASES), 17)
+    async def test_ac5_external_audited_dataset_loader_and_mechanism_smoke_runner(
+        self,
+    ) -> None:
+        """验收项 5：验证内置纯机制冒烟夹具（非业务金标）与外部经审核 JSON/JSONL 基准集加载评测闭环."""
         runner = EvaluationRunner()
-        report = await runner.run_golden_17_suite()
 
-        metrics_by_code = {m["metric_code"]: m for m in report["metrics"]}  # type: ignore[index]
-        self.assertEqual(metrics_by_code["m1_understanding"]["numerator"], 17)
-        self.assertEqual(metrics_by_code["m1_understanding"]["denominator"], 17)
-        self.assertEqual(metrics_by_code["m2_evidence_recall"]["numerator"], 17)
-        self.assertEqual(metrics_by_code["m2_evidence_recall"]["denominator"], 17)
-        self.assertEqual(metrics_by_code["m3_evidence_selection"]["numerator"], 17)
-        self.assertEqual(metrics_by_code["m3_evidence_selection"]["denominator"], 17)
-        # 17 题中 8 题命中标准问答直出快通道（自动排除出指标 4 分母），9 题手册组合生成首稿全部合格
-        self.assertEqual(metrics_by_code["m4_first_draft_pass"]["numerator"], 9)
-        self.assertEqual(metrics_by_code["m4_first_draft_pass"]["denominator"], 9)
-        # 4 组线上典型痛点对照（员工临额跑偏、截图示例金额与前提后置、卡片状态脑补、章节号外露）全部通过
+        # 1) 默认内置机制冒烟夹具：显式标记 is_business_audited=False，仅验证工程防线机制
+        smoke_report = await runner.run_dataset(BUILTIN_MECHANISM_SMOKE_URI)
+        self.assertFalse(smoke_report["is_business_audited"])
+        metrics_by_code = {m["metric_code"]: m for m in smoke_report["metrics"]}  # type: ignore[index]
+        self.assertEqual(metrics_by_code["m1_understanding"]["numerator"], 3)
+        self.assertEqual(metrics_by_code["m1_understanding"]["denominator"], 3)
+        self.assertEqual(metrics_by_code["m2_evidence_recall"]["numerator"], 1)
+        self.assertEqual(metrics_by_code["m3_evidence_selection"]["numerator"], 1)
+        self.assertEqual(metrics_by_code["m4_first_draft_pass"]["numerator"], 1)
         self.assertEqual(metrics_by_code["m5_verifier_contrast"]["numerator"], 4)
         self.assertEqual(metrics_by_code["m5_verifier_contrast"]["denominator"], 4)
 
-        diag = report["diagnostics"]  # type: ignore[index]
+        diag = smoke_report["diagnostics"]  # type: ignore[index]
         self.assertEqual(diag["m1_failed_ids"], [])
         self.assertEqual(diag["m2_failed_ids"], [])
         self.assertEqual(diag["m3_failed_ids"], [])
         self.assertEqual(diag["m4_failed_ids"], [])
         self.assertEqual(diag["m5_missed_bad_ids"], [])
         self.assertEqual(diag["m5_false_alarm_good_ids"], [])
+
+        # 2) 外部经业务审核与源码核实的 JSON 与 JSONL 评测集文件加载与按阶段执行
+        base_ds = build_mechanism_smoke_dataset()
+        audited_ds = base_ds.model_copy(
+            update={
+                "dataset_id": "qa_audited_release_v1",
+                "description": "经业务与源码核实的外部准入基准集",
+                "is_business_audited": True,
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            json_path = Path(tmpdir) / "audited_benchmark.json"
+            json_path.write_text(
+                audited_ds.model_dump_json(indent=2),
+                encoding="utf-8",
+            )
+            json_report = await runner.run_dataset(str(json_path))
+            self.assertEqual(json_report["dataset_id"], "qa_audited_release_v1")
+            self.assertTrue(json_report["is_business_audited"])
+            self.assertEqual(len(json_report["metrics"]), 5)  # type: ignore[arg-type]
+
+            jsonl_path = Path(tmpdir) / "audited_stream.jsonl"
+            jsonl_lines = [
+                json.dumps(
+                    {"stage": "m1_understanding", "data": audited_ds.m1_samples[0].model_dump(mode="json")},
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {"stage": "m5_verifier_contrast", "data": audited_ds.m5_pairs[0].model_dump(mode="json")},
+                    ensure_ascii=False,
+                ),
+            ]
+            jsonl_path.write_text("\n".join(jsonl_lines), encoding="utf-8")
+            loaded_jsonl = load_benchmark_dataset(str(jsonl_path))
+            self.assertTrue(loaded_jsonl.is_business_audited)
+            jsonl_report = await runner.run_dataset(
+                str(jsonl_path),
+                stages=["m1_understanding", "m5_verifier_contrast"],
+            )
+            self.assertEqual(len(jsonl_report["metrics"]), 2)  # type: ignore[arg-type]
+
+            # 3) 缺失文件路径抛出 FileNotFoundError
+            with self.assertRaises(FileNotFoundError):
+                await runner.run_dataset(str(Path(tmpdir) / "non_existent.json"))
 
 
 if __name__ == "__main__":

@@ -7,16 +7,18 @@
 3. 服务端缓冲生成 + `RESELECT_EVIDENCE` 修复后 `t_agent_search` 最终证据同步 + `t_agent_part.result_code` 精确回写；
 4. 真实三轮「员工办卡 + 临时额度 -> 申请进度在哪看」歧义澄清与补充消解、否定纠正条件提取、跨轮动作继承及会话重置隔离；
 5. 首页曝光点击归因自动对齐 `home_card`、跨会话归因/评价越权拦截、双层评价追加与未解决分诊；
-6. 检索源异常禁误报“不支持该业务”、直出快通道 `permission_points` 校验、《问答完整版.md》复杂并列章节号脱敏。
+6. 检索源异常禁误报“不支持该业务”、直出快通道 `permission_points` 校验、复杂并列章节号负向脱敏及外部评测集路由校验。
 """
 
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from pydantic import SecretStr
@@ -914,12 +916,42 @@ class FullDesignComplianceAuditE2ETest(unittest.IsolatedAsyncioTestCase):
             app,
             "POST",
             "/evaluate/run",
-            {"batch_tag": "audit_golden_17"},
+            {"batch_tag": "mechanism_smoke_check"},
         )
         self.assertEqual(code, 200)
         eval_json = json.loads(eval_raw)
         self.assertEqual(eval_json["status"], "completed")
+        self.assertEqual(eval_json["dataset_path"], "builtin://mechanism_smoke")
+        self.assertFalse(eval_json["is_business_audited"])
         self.assertEqual(len(eval_json["metrics"]), 5)
+
+        # 指定外部经审核 JSON 基准集路径 -> 200；指定不存在的路径 -> 404
+        from esp_agent.evaluation import build_mechanism_smoke_dataset
+
+        ext_ds = build_mechanism_smoke_dataset().model_copy(
+            update={"dataset_id": "ext_audited_v1", "is_business_audited": True}
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ext_file = Path(tmpdir) / "audited.json"
+            ext_file.write_text(ext_ds.model_dump_json(), encoding="utf-8")
+            code_ext, ext_raw = await _call_asgi(
+                app,
+                "POST",
+                "/evaluate/run",
+                {"dataset_path": str(ext_file), "batch_tag": "release_gate"},
+            )
+            self.assertEqual(code_ext, 200)
+            ext_json = json.loads(ext_raw)
+            self.assertEqual(ext_json["dataset_id"], "ext_audited_v1")
+            self.assertTrue(ext_json["is_business_audited"])
+
+            code_404, _ = await _call_asgi(
+                app,
+                "POST",
+                "/evaluate/run",
+                {"dataset_path": str(Path(tmpdir) / "missing.json")},
+            )
+            self.assertEqual(code_404, 404)
 
     async def test_audit2_fast_direct_qa_sse_replay_completeness_and_http_403_409(self) -> None:
         """审查项 2：快通道直出跳过生成、断线重放完整携带 `issue_ids` + `recommendations`，异文冲突 409、越权 403."""
@@ -1354,7 +1386,7 @@ class FullDesignComplianceAuditE2ETest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(is_condition_compatible_for_direct_qa(part, std_with_perm))
 
-        # 《问答完整版.md》第 5 题与第 10 题真实复杂章节号脱敏验证
+        # 旧版客服历史输出中暴露的复杂并列章节号泄露负向样本脱敏回归
         q5_raw = "处理结果实时生效。如需详细操作，请参考知识库中「复核流程设置详见7.2」及「我的业务复核（5.6）」章节。"
         q10_raw = "此设计旨在防止误操作，保障账户安全（具体流程详见知识库5.3及5.6章节）。年费3.5万元。"
         self.assertTrue(has_manual_section_leak(q5_raw))

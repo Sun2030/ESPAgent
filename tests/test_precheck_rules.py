@@ -36,6 +36,17 @@ class PrecheckRulesTest(unittest.TestCase):
         self.assertIn("copied_static_manual_example_value", v2)
         self.assertIn("unconditional_immediate_effect_without_approval_premise", v2)
 
+        # 案例 3：泛化任意手册静态账户额度/使用率示例值（非仅限 10,000/0%）同样拦截
+        arbitrary_static_draft = (
+            "进入卡片查询页面即可查看，当前可用额度为5,000元，额度使用率为25%。"
+        )
+        v3 = evaluate_draft_rules(
+            arbitrary_static_draft,
+            user_raw_query="怎么查看卡片可用额度？",
+            target_object="员工与卡片信息",
+        )
+        self.assertIn("copied_static_manual_example_value", v3)
+
     def test_passes_compliant_good_draft(self) -> None:
         good_draft = (
             "1. **适用前提**：仅支持个人承债商务卡；企业授权人或已分配临时额度调整权限的普通用户可发起。\n"

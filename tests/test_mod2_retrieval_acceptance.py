@@ -208,7 +208,7 @@ class Module2RetrievalAcceptanceTest(unittest.IsolatedAsyncioTestCase):
             route_key=KnowledgeDomainRoute.PLATFORM_MANUAL,
             entry_id="man_4_4_card_status",
             title="4.4 员工与卡片查询",
-            snippet="员工与卡片页面展示卡片状态：已注销卡片实时生效，管制状态下卡片无法被查询。",
+            snippet="员工与卡片页面展示持卡人卡片列表及对应的卡片状态说明。",
             score=0.83,
         )
         part_status = PartExtraction(

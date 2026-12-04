@@ -148,7 +148,7 @@ class Module3GenerationVerificationAcceptanceTest(unittest.IsolatedAsyncioTestCa
         self.assertIn("detached_or_missing_approval_premise", rep_a.violations)
         self.assertIn("copied_static_manual_example_value", rep_a.violations)
 
-        # (b) 实测问答第16题缺陷：卡片状态混入“审批中/处理中”并凭常规逻辑脑补“挂失/冻结”
+        # (b) 旧版客服典型负向缺陷样本回归：将工单流转“审批中/处理中”混入卡片状态，并凭常规逻辑脑补证据未提及的“挂失/冻结”
         card_part = PartExtraction(
             seq=1,
             topic="card_query_and_status",
@@ -165,12 +165,12 @@ class Module3GenerationVerificationAcceptanceTest(unittest.IsolatedAsyncioTestCa
                     source_kind=KnowledgeSourceKind.USER_MANUAL,
                     route_key=KnowledgeDomainRoute.PLATFORM_MANUAL,
                     entry_id="man_4_4",
-                    snippet="员工与卡片页面包含已注销与管制状态。",
+                    snippet="员工与卡片查询页面展示卡片状态栏（含正常、已注销等知识库记载状态）。",
                 )
             ],
         )
         bad_card_draft = (
-            "卡片状态包括：1. 已注销；2. 管制状态；3. 审批中/处理中；"
+            "卡片状态包括：1. 正常；2. 已注销；3. 审批中/处理中；"
             "4. 挂失/冻结（手册未直接提及，但根据商务卡常规管理逻辑可能存在）。"
         )
         rep_b = self.verifier.verify_draft_deterministically(

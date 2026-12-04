@@ -28,10 +28,25 @@ from esp_agent.utils.text_clean import (
     strip_think_tags,
 )
 
-# 截图中典型静态配图/手册示例数字：固定额度 10,000 元、使用率 0%
+# 手册配图/示例中静态账户额度与使用率断言模式（区分政策上限“最高X元”与账户静态事实“固定额度/可用额度为X元、额度使用率X%”）
 _STATIC_MANUAL_EXAMPLE_RE = re.compile(
-    r"(?:固定额度为?\s*10[,，]?000\s*元|(?:当前)?额度使用率\s*0%|如\s*B\s*公司作为出账主体)"
+    r"(?:(?:账户|当前|卡片)?固定额度(?:为|是)?\s*(\d+(?:[,，]\d{3})*(?:\.\d+)?)\s*(?:万元|万|元)"
+    r"|(?:账户|当前|卡片)?可用额度(?:为|是|剩余)?\s*(\d+(?:[,，]\d{3})*(?:\.\d+)?)\s*(?:万元|万|元)"
+    r"|(?:当前)?额度使用率(?:为|是)?\s*(\d+(?:\.\d+)?)%)"
 )
+
+
+def _has_copied_static_manual_example(draft_text: str, user_raw_query: str = "") -> bool:
+    """检测草稿是否将手册配图或示例中的静态账户额度/使用率数值当作当前客户事实输出."""
+    norm_query = user_raw_query.replace(",", "").replace("，", "")
+    for match in _STATIC_MANUAL_EXAMPLE_RE.finditer(draft_text):
+        raw_num = next((g for g in match.groups() if g is not None), "")
+        clean_num = raw_num.replace(",", "").replace("，", "")
+        if clean_num and clean_num not in norm_query:
+            return True
+    return False
+
+
 # 提取带量词的关键业务数值（金额、万元、天数、月数、家数、百分比）
 _NUMERIC_CLAIM_RE = re.compile(
     r"(\d+(?:[,，]\d{3})*(?:\.\d+)?)\s*(万元|万/年|万|元|%|天|个工作日|个月|家)"
@@ -161,9 +176,8 @@ class LayeredRuleVerifier:
         if any(claim in draft_text for claim in _PROHIBITED_PROXY_CLAIMS):
             violations.append("prohibited_account_fact_assertion")
 
-        # 3. 照抄手册静态示例数值检查（如固定额度 10,000 元、使用率 0%、如 B 公司）
-        norm_query = user_raw_query.replace(",", "").replace("，", "")
-        if _STATIC_MANUAL_EXAMPLE_RE.search(draft_text) and "10000" not in norm_query:
+        # 3. 照抄手册静态账户示例数值检查（如配图中的账户固定额度、可用额度、额度使用率百分比）
+        if _has_copied_static_manual_example(draft_text, user_raw_query):
             violations.append("copied_static_manual_example_value")
 
         # 4. 关键业务金额/期限/比例原文出处对账（杜绝编造数字）
@@ -289,7 +303,7 @@ class LayeredRuleVerifier:
                 )
             elif v == "copied_static_manual_example_value":
                 instructions.append(
-                    "【剔除静态示例】删除手册示例中的“固定额度10,000元”、“额度使用率0%”或“如B公司”等静态示例值。"
+                    "【剔除静态示例】删除手册配图或示例中的静态账户固定额度、可用额度或额度使用率百分比等示例数值，不得将其作为当前客户事实输出。"
                 )
             elif v.startswith("ungrounded_numeric_claim:"):
                 nums = v.split(":", 1)[1]
@@ -364,8 +378,7 @@ class LayeredRuleVerifier:
             return cleaned, False
         if has_manual_section_leak(cleaned):
             return cleaned, False
-        norm_query = user_raw_query.replace(",", "").replace("，", "")
-        if _STATIC_MANUAL_EXAMPLE_RE.search(cleaned) and "10000" not in norm_query:
+        if _has_copied_static_manual_example(cleaned, user_raw_query):
             return cleaned, False
         if any(phrase in cleaned for phrase in _SPECULATIVE_PHRASES):
             return cleaned, False
@@ -394,7 +407,7 @@ class LayeredRuleVerifier:
                     s.strip()
                     for s in re.split(r"[。\n]+", top_snippet)
                     if s.strip()
-                    and not _STATIC_MANUAL_EXAMPLE_RE.search(s)
+                    and not _has_copied_static_manual_example(s)
                     and not any(p in s for p in _SPECULATIVE_PHRASES)
                     and _check_approval_premise_proximity(s)
                 ]

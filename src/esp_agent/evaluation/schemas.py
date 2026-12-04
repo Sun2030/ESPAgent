@@ -2,7 +2,8 @@
 
 统计通则：
 - 所有指标同时记录分子件数 `numerator` 与分母基数 `denominator`；
-- 分母为 0 时 `status="无适用样本"`，不强算百分比。
+- 分母为 0 时 `status="无适用样本"`，不强算百分比；
+- 离线评测（指标 1~5）面向经业务审核与源码核实的正式标注评测集（JSON/JSONL），绝不将旧版未审核生成记录当作金标答案。
 """
 
 from __future__ import annotations
@@ -21,7 +22,11 @@ from esp_agent.domain.enums import (
     KnowledgeDomainRoute,
     UserRole,
 )
-from esp_agent.domain.schemas import PartExtraction, PartRetrievalDecision
+from esp_agent.domain.schemas import (
+    PartExtraction,
+    PartRetrievalDecision,
+    SingleTrackSearchResult,
+)
 
 
 class MetricRatio(BaseModel):
@@ -47,7 +52,7 @@ class MetricRatio(BaseModel):
 
 
 class ExpectedPartGold(BaseModel):
-    """指标 1（理解与澄清正确率）单个子问题的离线评测金标."""
+    """指标 1（理解与澄清正确率）单个子问题的离线评测预期结构."""
 
     topic: str
     target_object: str
@@ -83,6 +88,14 @@ class EvidenceRecallEvalSample(BaseModel):
     )
 
 
+class M2IsolatedRecord(BaseModel):
+    """指标 2 离线评测记录（支持直接提供检索快照或运行时调用真实 RAG 服务）."""
+
+    sample: EvidenceRecallEvalSample
+    std_result: SingleTrackSearchResult | None = None
+    manual_result: SingleTrackSearchResult | None = None
+
+
 class EvidenceSelectionEvalSample(BaseModel):
     """指标 3（证据选用正确率）单子问题离线隔离评测样本."""
 
@@ -101,6 +114,14 @@ class EvidenceSelectionEvalSample(BaseModel):
         description="应当被识别并隔离至 conflict_evidences 的冲突证据 ID",
     )
     expected_channel: DispatchChannel | None = None
+
+
+class M3IsolatedRecord(BaseModel):
+    """指标 3 离线隔离评测记录（喂入固定的上游双路候选池以隔离召回误差）."""
+
+    sample: EvidenceSelectionEvalSample
+    std_result: SingleTrackSearchResult
+    manual_result: SingleTrackSearchResult
 
 
 class FirstDraftEvalSample(BaseModel):
@@ -124,6 +145,13 @@ class FirstDraftEvalSample(BaseModel):
     )
 
 
+class M4IsolatedRecord(BaseModel):
+    """指标 4 离线评测记录（可携带预采首稿，或在评测时实时调用生成模型产出首稿）."""
+
+    sample: FirstDraftEvalSample
+    first_draft: str | None = None
+
+
 class VerifierContrastPairSample(BaseModel):
     """指标 5（校验对照用例通过率）配对对照评测样本."""
 
@@ -131,8 +159,24 @@ class VerifierContrastPairSample(BaseModel):
     user_raw_query: str
     parts: list[PartExtraction] = Field(min_length=1)
     decisions: list[PartRetrievalDecision] = Field(min_length=1)
-    good_draft: str = Field(description="人工核定的合格好稿（预期应放行 passed=True）")
+    good_draft: str = Field(description="经业务核定的合格好稿（预期应放行 passed=True）")
     bad_draft: str = Field(description="人工构造或线上采集的典型错稿（预期应拦截 passed=False）")
+
+
+class OfflineBenchmarkDataset(BaseModel):
+    """标准离线单环节隔离评测数据集模型（从外部受控 JSON/JSONL 文件加载）."""
+
+    dataset_id: str
+    description: str = ""
+    is_business_audited: bool = Field(
+        default=False,
+        description="是否已经过业务侧对照真实手册与系统源码审核（区分正式基准集与纯机制自检夹具）",
+    )
+    m1_samples: list[UnderstandingEvalSample] = Field(default_factory=list)
+    m2_records: list[M2IsolatedRecord] = Field(default_factory=list)
+    m3_records: list[M3IsolatedRecord] = Field(default_factory=list)
+    m4_records: list[M4IsolatedRecord] = Field(default_factory=list)
+    m5_pairs: list[VerifierContrastPairSample] = Field(default_factory=list)
 
 
 class VerifierContrastDiagnostics(BaseModel):
@@ -186,11 +230,14 @@ class IssueWindowSample(BaseModel):
 
 
 class OfflineEvalTriggerRequest(BaseModel):
-    """触发离线单环节隔离评测（指标 1~5，默认可直接使用内置 17 组实测基准集）请求体."""
+    """触发离线单环节隔离评测（指标 1~5）请求体."""
 
     dataset_path: str = Field(
-        default="builtin://golden_17_qa",
-        description="离线标注基准集路径（默认使用内置 17 组实测问答基准集）",
+        default="builtin://mechanism_smoke",
+        description=(
+            "外部经业务审核与源码核实的评测集 JSON/JSONL 文件路径；"
+            "未指定时默认运行纯机制级合成冒烟夹具 builtin://mechanism_smoke"
+        ),
     )
     stages: list[
         Literal[
@@ -209,7 +256,7 @@ class OfflineEvalTriggerRequest(BaseModel):
             "m5_verifier_contrast",
         ]
     )
-    batch_tag: str = Field(default="mvp_golden_17")
+    batch_tag: str = Field(default="mechanism_smoke")
 
 
 class FailureDistributionReport(BaseModel):
