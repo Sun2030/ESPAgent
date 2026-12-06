@@ -368,6 +368,7 @@ class CustomerServiceOrchestrator:
                     clean_std, std_ok = self._rule_verifier.sanitize_and_verify_outbound_text(
                         raw_std,
                         user_raw_query=req.query,
+                        adopted_evidences=d.adopted_evidences,
                     )
                     verified = self._rule_verifier.verify_draft_deterministically(
                         draft_text=clean_std,
@@ -439,6 +440,7 @@ class CustomerServiceOrchestrator:
             final_answer, outbound_ok = self._rule_verifier.sanitize_and_verify_outbound_text(
                 final_answer,
                 user_raw_query=req.query,
+                adopted_evidences=[ev for d in effective_decisions for ev in d.adopted_evidences],
             )
             if outbound_ok and final_reply_kind in (ReplyKind.DIRECT_QA, ReplyKind.COMPOSED_ANSWER):
                 outbound_ok = self._rule_verifier.verify_draft_deterministically(

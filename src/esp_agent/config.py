@@ -95,6 +95,9 @@ class Settings(BaseModel):
         default="如需结合后台个案记录进一步排查，请拨打商务卡企业客户服务热线或在企业服务平台点击「联系人工客服」提交核实。",
     )
 
+    # 由部署方挂载的独立标注评测批次，客户端仅按数据集 ID 选择。
+    reviewed_evaluation_file: Path | None = None
+
     # --- 可观测性 ---
     otlp_endpoint: str = Field(default="")
 

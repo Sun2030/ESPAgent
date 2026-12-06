@@ -1,6 +1,6 @@
 # ESPAgent — 商务卡企业服务平台智能客服一期 MVP
 
-本项目基于 **AgentScope 2.0 + FastAPI + SQLAlchemy 2.0 Async + TDSQL** 构建商务卡企业服务平台智能客服一期 MVP，完整落地《商务卡智能客服一期改造技术方案》。
+本项目基于 **AgentScope 2.0 + FastAPI + SQLAlchemy 2.0 Async + TDSQL** 构建商务卡企业服务平台智能客服一期 MVP。业务验收依据《商务卡智能客服一期操作方案 第二版》。
 
 一期核心目标：**优先解决答复可靠性问题，杜绝“答非所问”与“无据脑补”，向客户输出“有明确依据、可直接执行的下一步指引”。**
 
@@ -27,8 +27,8 @@ ESPAgent/
 │   ├── db/                              # TDSQL 异步连接池、9 张表 ORM 模型与毫秒级短事务仓储层
 │   ├── sse/                             # 阶段进度实时保活 + 校验落库后整轮正文发布 SSE 帧协议
 │   ├── api/                             # 对外 HTTP 路由层（健康检查、主对话、推荐题池管控、双层评价）
-│   └── evaluation/                      # 全 8 项核心指标计算器、17 组实测黄金基准集与离线评测 Runner (/evaluate/run)
-└── tests/                               # 骨架与四大核心功能模块全量自动化验收测试套件（33 项测试）
+│   └── evaluation/                      # 8 项指标计算器、历史问题清单及独立标注批次评测 (/evaluate/run)
+└── tests/                               # 骨架与四个模块的工程回归测试
 ```
 
 ---
@@ -39,7 +39,7 @@ ESPAgent/
 | :--- | :--- |
 | **被表面词带偏（问“员工的临额”答成“员工编号管理”）** | [`UnderstandingNormalizer`](src/esp_agent/understanding/normalizer.py) 剥离定语强校准核心对象 + [`evidence_filter.py`](src/esp_agent/rag/evidence_filter.py) 剔除异业务切片 + 首轮落空自动触发 `round_no=2` 定向重检 |
 | **混淆状态概念、缺乏依据时自行脑补“挂失/冻结”** | 选据层剔除纯工单流转切片；[`LayeredRuleVerifier`](src/esp_agent/verification/rule_verifier.py) 确定性拦截无出处状态词与“按常规逻辑推测”套话 |
-| **照抄手册静态示例金额（10,000元/0%）、审批前提后置** | 原文数值对账 + 静态示例黑名单 + 75 字紧邻度核查强制将审批复核前提紧贴“实时生效”同句输出 |
+| **照抄手册静态示例金额（10,000元/0%）、审批前提后置** | 原文数值及适用规则对账 + 静态示例检查 + 75 字紧邻度核查强制将审批复核前提紧贴“实时生效”同句输出 |
 | **边吐字边直推前端，错答无法撤回** | [`GenerationVerificationPipeline`](src/esp_agent/verification/pipeline.py) 服务端缓冲流式生成，经规则优先 + 疑难按需复核及靶向修复，TDSQL 原子落库后再整轮 SSE 下发 |
 | **全局单例耦合、明文密码硬编码、`<think>` 正则失效** | Lifespan 容器管理、全环境变量 `SecretStr` 注入、每轮无共享状态 `Agent` 实例、双重 `<think>` 与章节号脱敏 |
 
@@ -54,7 +54,25 @@ ESPAgent/
    pip install -e ".[dev]"
    uvicorn esp_agent.main:app --host 0.0.0.0 --port 8080 --reload
    ```
-4. **运行全量自动化验收测试（含 17 组实测问答黄金基准集）**：
+4. **运行工程回归测试**
    ```bash
-   PYTHONPATH=src python3 -m unittest discover -s tests -v
+   python -m pytest -q
    ```
+
+## 历史样例与业务验收
+
+仓库保留旧版客服场景的 17 个题号和问句，供客服入口重放、故障复现和人工对照。旧答可以帮助发现待查问题。判断新版答复的卡种范围、角色、费用、步骤和时效，使用当期已审核标准问答或有效手册，并由业务独立标注。
+
+`POST /evaluate/run` 默认返回 `builtin://historical_17_questions` 历史问题清单，`status` 为 `not_scored`，计分样本为 0，`metrics` 为空。旧调用中的 `builtin://golden_17_qa` 也返回这份清单。此前针对这 17 题公布的比例和“正例通过”结论已撤回。已记录的 HTTP 状态、直出或组合次数、数据库回放结果仅用于检查工程行为。
+
+正式评测时，将独立标注批次的 JSON 文件挂载到服务端，在 `ESP_REVIEWED_EVALUATION_FILE` 中指定文件路径。请求的 `dataset_path` 填 `reviewed://<dataset_id>`。批次包含以下信息。
+
+| 字段 | 内容 |
+| --- | --- |
+| `dataset_id`、`review_ref`、`knowledge_refs`、`run_ref` | 批次标识、独立业务标注记录、已审核知识的版本与定位、实际被测运行记录 |
+| `understanding`、`recall` | 每条分别提供 `sample` 与实际理解结果 `observed`，或 `sample` 与实际双路召回 `standard`、`manual` |
+| `selection` | 提供独立标注的 `sample` 及含必需依据的双路候选，在当前版本重跑选据 |
+| `first_drafts` | 提供独立的必答要点和禁止断言（`sample`）以及被测运行的 `observed_first_draft`，缺稿填 `null` |
+| `verifier_pairs` | 提供独立核定的好稿、错稿和对应证据，在当前版本重跑校验 |
+
+请求可以通过 `stages` 选择指标。零分母的指标显示“无适用样本”，百分比为空。数据结构见 [评测模型](src/esp_agent/evaluation/schemas.py)。

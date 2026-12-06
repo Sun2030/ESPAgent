@@ -233,7 +233,7 @@ class Module3GenerationVerificationAcceptanceTest(unittest.IsolatedAsyncioTestCa
     async def test_ac2_on_demand_llm_review_gating_zero_overhead_on_clean_cases(self) -> None:
         """验收项 2：常规无冲突合格稿零二次模型调用放行；存在冲突或部分缺口时按需触发模型复核."""
         good_draft = (
-            "1. 适用前提：仅限个人承债商务卡。\n"
+            "1. 适用前提：个人承债商务卡支持调整临时额度。\n"
             "2. 菜单入口：进入「业务办理-调整临时额度」页面。\n"
             "3. 操作动作：筛选账户点击「调整」，输入额度（最高20,000元）与有效期（默认30天）后提交。\n"
             "4. 生效条件：若企业已配置复核审批流须经审批通过后生效；未配置审批流时授权人提交实时生效。"

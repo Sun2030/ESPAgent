@@ -224,7 +224,7 @@ def extract_explicit_user_conditions(
     is_group: bool | None = None
     pos_group = any(
         k in user_text
-        for k in ("集团", "子公司", "成员公司", "关联公司", "10家", "多家公司", "世界500强", "两战客户")
+        for k in ("集团", "子公司", "成员公司", "关联公司")
     ) and not any(neg in user_text for neg in ("不是集团", "非集团"))
     pos_single = any(k in user_text for k in ("单家公司", "单一公司", "只有一家公司", "非集团", "不是集团"))
     if pos_single:

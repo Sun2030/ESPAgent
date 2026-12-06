@@ -12,6 +12,10 @@ from esp_agent.rag.evidence_filter import covers_requested_action, mentions_targ
 _CLAUSES = re.compile(r"[。；;！？\n]|[，,](?!\d{3}(?:\D|$))")
 _LABEL = re.compile(r"^\s*(?:[•*-]|\d+[.、])?\s*(?:(?:适用前提|菜单入口|操作动作|生效条件)[：:])?")
 _MARKUP = re.compile(r"[\s，,、·「」《》【】（）()\[\]*：:。；;]")
+_EXCLUSIVE_CARD = re.compile(
+    r"(?<!非)(?<!不是)(?<!不)"
+    r"(?:仅限(?:于)?|只支持|仅支持|仅适用于?|只有)\s*(个人|单位|公司|企业)承债(?:商务)?卡?(?:片)?"
+)
 _SYNONYMS = (
     ("须待", "须经"),
     ("复核审批流", "复核流程"),
@@ -38,23 +42,25 @@ def _normalize(text: str) -> str:
     return text
 
 
+def exclusive_card_scopes(text: str) -> set[str]:
+    scopes = set()
+    for match in _EXCLUSIVE_CARD.finditer(text):
+        if re.match(r"\s*(?:[、/与及或和]|以及|或者)\s*(?:个人|单位|公司|企业)承债", text[match.end():]):
+            continue
+        scopes.add("个人" if match[1] == "个人" else "单位")
+    return scopes
+
+
 def _extractive(claim: str, evidence: EvidenceRef) -> bool:
     source = _normalize(evidence.snippet)
+    if not exclusive_card_scopes(claim).issubset(exclusive_card_scopes(source)):
+        return False
     for occurrence in re.finditer(re.escape(claim), source):
         preceding = source[: occurrence.start()]
         if not re.search(r"(?:不|未|非|不能|不得|禁止|无法|不应)$", preceding):
             return True
-    if claim.startswith(("仅限", "仅支持")):
-        # Only the explicitly scoped card type is a safe short summary.
-        card = claim.removeprefix("仅限").removeprefix("仅支持")
-        return (
-            card in ("个人承债商务卡", "单位承债商务卡")
-            and card in source
-            and (
-                evidence.applicable_conditions.liability_type.value != "unknown"
-                or ("个人承债" in source) != ("单位承债" in source)
-            )
-        )
+    if re.fullmatch(r"(?:仅限|仅支持|只支持)(?:个人|单位|公司|企业)承债(?:商务)?卡", claim):
+        return bool(exclusive_card_scopes(claim))
     if claim.endswith("提交") and claim[:-2] in source and "提交" in source:
         return True
     return False

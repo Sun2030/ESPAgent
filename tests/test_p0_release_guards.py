@@ -29,11 +29,12 @@ from esp_agent.rag.dual_retriever import (
     SearchRoundRecord,
 )
 from esp_agent.rag.evidence_filter import detect_cross_source_conflict, enrich_evidence_metadata
+from esp_agent.understanding.normalizer import extract_explicit_user_conditions
 from esp_agent.verification.pipeline import (
     AgentScopeExecutionAdapter,
     GenerationVerificationPipeline,
 )
-from esp_agent.verification.rule_verifier import LayeredRuleVerifier
+from esp_agent.verification.rule_verifier import LayeredRuleVerifier, quote_supports_claim
 
 STD = KnowledgeSourceKind.STANDARD_QA
 MAN = KnowledgeSourceKind.USER_MANUAL
@@ -363,3 +364,79 @@ async def test_paraphrase_requires_current_adopted_source(proof, expected):
         decisions=[d],
     )
     assert reviewed and verdict.passed is expected
+
+
+def test_eligibility_scope_must_be_supported_by_the_current_source():
+    question = part(
+        "个人承债卡是否支持临时额度？",
+        action="check_eligibility",
+        known_conditions=BusinessConditions(liability_type=CardLiabilityType.PERSONAL),
+    )
+    claim = "临时额度仅支持个人承债商务卡。"
+    for text, expected in [
+        ("临时额度支持个人承债商务卡。", False),
+        ("临时额度仅支持单位承债商务卡。", False),
+        ("临时额度并非仅支持个人承债商务卡。", False),
+        ("临时额度仅支持个人承债商务卡和单位承债商务卡。", False),
+        ("临时额度仅支持个人承债商务卡。", True),
+    ]:
+        d = select(question, [], [evidence("scope", text)])
+        verdict = LayeredRuleVerifier().verify_draft_deterministically(
+            draft_text=claim,
+            user_raw_query=question.question_text,
+            executable_parts=[question],
+            decisions=[d],
+        )
+        assert verdict.passed is expected
+        assert quote_supports_claim(claim, text, text) is expected
+
+
+def test_company_count_and_customer_ranking_do_not_confirm_group_status():
+    for text in (
+        "我们有10家公司，数据服务怎么收费？",
+        "世界500强客户如何申请？",
+        "两战客户怎么申请？",
+    ):
+        condition, fields = extract_explicit_user_conditions(text)
+        assert condition.is_group_customer is None and "is_group_customer" not in fields
+    assert extract_explicit_user_conditions("我们是集团客户")[0].is_group_customer is True
+
+
+def test_final_verification_distinguishes_an_example_from_a_sourced_rule():
+    claim = "测试产品约定的固定额度为10,000元。"
+    check = LayeredRuleVerifier.sanitize_and_verify_outbound_text
+    assert not check(claim)[1]
+    screenshot = evidence("picture", claim, title="测试产品页面示例")
+    assert not check(claim, adopted_evidences=[screenshot])[1]
+    rule = evidence("policy", claim, title="测试产品条款")
+    assert check(claim, adopted_evidences=[rule])[1]
+    assert not check("您的固定额度为10,000元。", adopted_evidences=[rule])[1]
+
+
+def test_approval_exception_requires_source_for_this_operation():
+    clause = "已配置审批流程时，测试操作无需复核并立即生效。"
+    check = LayeredRuleVerifier.sanitize_and_verify_outbound_text
+    assert not check(clause)[1]
+    assert not check(clause, adopted_evidences=[evidence("M", "测试操作须经复核后生效。")])[1]
+    assert check(clause, adopted_evidences=[evidence("M", clause)])[1]
+
+
+@pytest.mark.parametrize(
+    "requested,covered",
+    [
+        (CardLiabilityType.CORPORATE, "个人承债商务卡"),
+        (CardLiabilityType.PERSONAL, "单位承债商务卡"),
+    ],
+)
+def test_scope_gap_describes_only_retrieved_material(requested, covered):
+    card = "单位承债卡" if requested == CardLiabilityType.CORPORATE else "个人承债卡"
+    question = part(
+        f"{card}是否支持调整临时额度？",
+        action="check_eligibility",
+        known_conditions=BusinessConditions(liability_type=requested),
+    )
+    decision = select(
+        question, [], [evidence("sample", f"{covered}可在测试页面点击调整临时额度。")]
+    )
+    note = decision.missing_aspect_note
+    assert note and covered in note and "待核实" in note and "不支持" not in note

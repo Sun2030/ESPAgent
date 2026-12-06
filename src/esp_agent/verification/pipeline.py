@@ -332,6 +332,7 @@ class GenerationVerificationPipeline:
                 clean_final, safe_ok = self._rules.sanitize_and_verify_outbound_text(
                     candidate_text,
                     user_raw_query=user_raw_query,
+                    adopted_evidences=[ev for d in working_decisions for ev in d.adopted_evidences],
                 )
                 if safe_ok:
                     strategy = (
@@ -417,6 +418,7 @@ class GenerationVerificationPipeline:
             clean_deg, ok = self._rules.sanitize_and_verify_outbound_text(
                 degraded_raw,
                 user_raw_query=user_raw_query,
+                adopted_evidences=[ev for d in working_decisions for ev in d.adopted_evidences],
             )
             if ok:
                 return BufferedGenerationResult(

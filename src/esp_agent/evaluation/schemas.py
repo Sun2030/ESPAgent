@@ -8,9 +8,16 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    computed_field,
+    model_validator,
+)
 
 from esp_agent.domain.enums import (
     CardLiabilityType,
@@ -19,9 +26,17 @@ from esp_agent.domain.enums import (
     FailureRootCause,
     FeedbackValue,
     KnowledgeDomainRoute,
+    KnowledgeSourceKind,
+    SearchStatus,
     UserRole,
 )
-from esp_agent.domain.schemas import PartExtraction, PartRetrievalDecision
+from esp_agent.domain.schemas import (
+    PartExtraction,
+    PartRetrievalDecision,
+    SingleTrackSearchResult,
+    UnderstandingResult,
+)
+from esp_agent.evaluation.historical_questions import HISTORICAL_DATASET
 
 
 class MetricRatio(BaseModel):
@@ -185,12 +200,104 @@ class IssueWindowSample(BaseModel):
     )
 
 
+class RecordedUnderstanding(BaseModel):
+    sample: UnderstandingEvalSample
+    observed: UnderstandingResult
+
+
+class RecordedSearch(BaseModel):
+    sample: EvidenceRecallEvalSample | EvidenceSelectionEvalSample
+    standard: SingleTrackSearchResult
+    manual: SingleTrackSearchResult
+
+    @model_validator(mode="after")
+    def validate_tracks(self):
+        if (
+            self.standard.source_kind != KnowledgeSourceKind.STANDARD_QA
+            or self.manual.source_kind != KnowledgeSourceKind.USER_MANUAL
+        ):
+            raise ValueError("双路记录的来源必须与对应知识库一致")
+        for track in (self.standard, self.manual):
+            if (track.status == SearchStatus.HIT) != bool(track.candidates):
+                raise ValueError("检索状态与实际候选记录不一致")
+            if track.route_key != self.sample.part.domain_route:
+                raise ValueError("检索记录与子问的知识域不一致")
+            if any(
+                (ev.source_kind, ev.route_key) != (track.source_kind, track.route_key)
+                for ev in track.candidates
+            ):
+                raise ValueError("候选条目与所属检索记录的来源或知识域不一致")
+        return self
+
+
+class RecallRecord(RecordedSearch):
+    sample: EvidenceRecallEvalSample
+
+    @model_validator(mode="after")
+    def require_recall_targets(self):
+        if self.sample.kb_has_complete_evidence and not self.sample.required_entry_ids:
+            raise ValueError("库中依据完整的召回样本须标明必需条目")
+        return self
+
+
+class SelectionRecord(RecordedSearch):
+    sample: EvidenceSelectionEvalSample
+
+    @model_validator(mode="after")
+    def require_selection_targets(self):
+        if not self.sample.required_adopted_ids:
+            raise ValueError("证据选用样本须独立标明应采纳的条目")
+        candidates = {
+            ev.entry_id for track in (self.standard, self.manual) for ev in track.candidates
+        }
+        if not self.sample.required_adopted_ids.issubset(candidates):
+            raise ValueError("指标 3 的固定候选池须含全部必需依据")
+        return self
+
+
+class RecordedFirstDraft(BaseModel):
+    sample: FirstDraftEvalSample
+    observed_first_draft: str | None = Field(description="被测版本的实际首稿；缺稿填 null")
+
+    @model_validator(mode="after")
+    def require_draft_criteria(self):
+        if not self.sample.is_direct_qa_sample:
+            if not self.sample.required_keypoints or not all(
+                k.strip() for k in self.sample.required_keypoints
+            ):
+                raise ValueError("应起草样本须提供独立标注的必答要点")
+            covered = {d.part_seq for d in self.sample.decisions if d.adopted_evidences}
+            if any(p.seq not in covered for p in self.sample.parts if not p.needs_clarification):
+                raise ValueError("指标 4 的可执行子问缺少采纳依据")
+        return self
+
+
+ReviewReference = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class ReviewedEvaluationDataset(BaseModel):
+    """由部署方提供的评测批次，记录独立业务标注、知识版本及被测运行的出处。"""
+
+    model_config = ConfigDict(extra="forbid")
+    dataset_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    review_ref: ReviewReference = Field(description="独立业务标注记录")
+    knowledge_refs: list[ReviewReference] = Field(
+        min_length=1, description="已审核标准问答或有效手册版本及定位"
+    )
+    run_ref: ReviewReference = Field(description="产生实际理解、召回或首稿记录的被测运行")
+    understanding: list[RecordedUnderstanding] = Field(default_factory=list)
+    recall: list[RecallRecord] = Field(default_factory=list)
+    selection: list[SelectionRecord] = Field(default_factory=list)
+    first_drafts: list[RecordedFirstDraft] = Field(default_factory=list)
+    verifier_pairs: list[VerifierContrastPairSample] = Field(default_factory=list)
+
+
 class OfflineEvalTriggerRequest(BaseModel):
-    """触发离线单环节隔离评测（指标 1~5，默认可直接使用内置 17 组实测基准集）请求体."""
+    """选择历史问题清单，或按 ID 选择独立标注的离线评测批次。"""
 
     dataset_path: str = Field(
-        default="builtin://golden_17_qa",
-        description="离线标注基准集路径（默认使用内置 17 组实测问答基准集）",
+        default=HISTORICAL_DATASET,
+        description="内置历史问题清单或 reviewed://<dataset_id> 独立标注批次",
     )
     stages: list[
         Literal[
@@ -209,7 +316,7 @@ class OfflineEvalTriggerRequest(BaseModel):
             "m5_verifier_contrast",
         ]
     )
-    batch_tag: str = Field(default="mvp_golden_17")
+    batch_tag: str = Field(default="offline_evaluation")
 
 
 class FailureDistributionReport(BaseModel):

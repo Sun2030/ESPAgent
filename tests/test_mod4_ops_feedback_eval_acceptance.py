@@ -1,4 +1,4 @@
-"""模块四（推荐题池管控过滤、双层评价联动分诊、线上指标 6~8 及 17 组实测问答黄金基准集）全量验收测试套件."""
+"""模块四（推荐题池管控过滤、双层评价联动分诊、线上指标 6~8 及 历史问题的非计分回放）全量验收测试套件."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from esp_agent.domain.schemas import (
     PartRetrievalDecision,
 )
 from esp_agent.evaluation import (
-    GOLDEN_17_QA_CASES,
+    HISTORICAL_17_QUESTIONS,
     EvaluationRunner,
     IssueFeedbackVersionRecord,
     IssueWindowSample,
@@ -61,7 +61,7 @@ class _FakeCard:
 
 
 class Module4OpsFeedbackEvalAcceptanceTest(unittest.IsolatedAsyncioTestCase):
-    """对齐一期方案第三章第 1/5/6 节、第五章全 8 项指标与 17 道实测样本的最终验收测试."""
+    """覆盖运营流程、指标口径和历史问题清单契约。"""
 
     def test_ac1_card_publish_gate_and_lifecycle_transitions(self) -> None:
         """验收项 1：推荐题卡必须绑定知识依据且通过「标准问+同义问+易混问」三项核验才允许上架."""
@@ -135,13 +135,13 @@ class Module4OpsFeedbackEvalAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         decision = PartRetrievalDecision(
             part_seq=1,
             channel=DispatchChannel.FAST_DIRECT_QA,
-            direct_standard_answer="仅支持个人承债商务卡调整临时额度。",
+            direct_standard_answer="关于单位承债商务卡调整临时额度，详情见本测试条目。",
             adopted_evidences=[
                 EvidenceRef(
                     source_kind=KnowledgeSourceKind.STANDARD_QA,
                     route_key=KnowledgeDomainRoute.PLATFORM_MANUAL,
                     entry_id="qa_corp_limit",
-                    snippet="仅支持个人承债商务卡调整临时额度。",
+                    snippet="关于单位承债商务卡调整临时额度，详情见本测试条目。",
                 )
             ],
         )
@@ -208,6 +208,70 @@ class Module4OpsFeedbackEvalAcceptanceTest(unittest.IsolatedAsyncioTestCase):
             llm_dynamic_questions=llm_dynamic,
         )
         self.assertEqual(empty_selected, [])
+
+    def test_followup_card_uses_its_recorded_liability_scope(self) -> None:
+        part = PartExtraction(
+            seq=1,
+            topic="card_query_and_status",
+            intent_code="query",
+            question_text="如何查单位承债卡的状态？",
+            target_object="卡片",
+            action="query",
+            known_conditions=BusinessConditions(liability_type=CardLiabilityType.CORPORATE),
+        )
+        card = _FakeCard(id=7, display_question="如何批量调整临时额度？", topic="temp_limit_adjust")
+        for scope, expected in [
+            (CardLiabilityType.CORPORATE, [7]),
+            (CardLiabilityType.PERSONAL, []),
+        ]:
+            with self.subTest(scope=scope):
+                card.conditions_json = {"liability_type": scope.value}
+                candidates = RecommendationFilterEngine().select_and_filter_followups(
+                    current_parts=[part],
+                    decisions=[],
+                    answered_queries=[part.question_text],
+                    published_followup_cards=[card],
+                    llm_dynamic_questions=[],
+                )
+                self.assertEqual([candidate.card_id for candidate in candidates], expected)
+
+    def test_dynamic_followup_follows_the_retrieved_card_scope_and_action(self) -> None:
+        part = PartExtraction(
+            seq=2,
+            topic="temp_limit_adjust",
+            intent_code="eligibility",
+            question_text="单位承债卡支持调整临时额度吗？",
+            target_object="临时额度",
+            action="check_eligibility",
+            known_conditions=BusinessConditions(liability_type=CardLiabilityType.CORPORATE),
+        )
+        for passage, eligible in [
+            ("测试条款中单位承债卡可在调整页面点击批量调整临时额度。", True),
+            ("测试条款中个人承债卡可在调整页面点击批量调整临时额度。", False),
+            ("测试条款中单位承债卡不支持调整临时额度。", False),
+        ]:
+            with self.subTest(passage=passage):
+                evidence = EvidenceRef(
+                    source_kind=KnowledgeSourceKind.USER_MANUAL,
+                    route_key=part.domain_route,
+                    entry_id="test-scope",
+                    version="v2",
+                    snippet=passage,
+                )
+                decision = PartRetrievalDecision(
+                    part_seq=part.seq,
+                    channel=DispatchChannel.REGULAR_COMPOSE,
+                    adopted_evidences=[evidence],
+                )
+                candidates = RecommendationFilterEngine().select_and_filter_followups(
+                    current_parts=[part],
+                    decisions=[decision],
+                    answered_queries=[part.question_text],
+                    llm_dynamic_questions=["如何批量调整临时额度？"],
+                )
+                self.assertEqual(len(candidates), int(eligible))
+                if eligible:
+                    self.assertEqual(candidates[0].basis["entry_id"], evidence.entry_id)
 
     def test_ac3_unresolved_feedback_triage_and_runtime_review_aggregation(self) -> None:
         """验收项 3：点【未解决】区分继续解答规则疑问 vs 转人工查个案；运行时分离统计热度与模块故障热点."""
@@ -351,34 +415,15 @@ class Module4OpsFeedbackEvalAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已评价数 / 可评价总数 = 2 / 3", m7.note or "")
         self.assertIn("未评价(结果未知)=1", m7.note or "")
 
-    async def test_ac5_golden_17_real_world_qa_end_to_end_benchmark(self) -> None:
-        """验收项 5：运行《问答完整版.md》全部 17 道实测问答黄金基准集，验证离线指标分母以及无语义裁决时的待判统计."""
-        self.assertEqual(len(GOLDEN_17_QA_CASES), 17)
-        runner = EvaluationRunner()
-        report = await runner.run_golden_17_suite()
-
-        metrics_by_code = {m["metric_code"]: m for m in report["metrics"]}  # type: ignore[index]
-        self.assertEqual(metrics_by_code["m1_understanding"]["numerator"], 17)
-        self.assertEqual(metrics_by_code["m1_understanding"]["denominator"], 17)
-        self.assertEqual(metrics_by_code["m2_evidence_recall"]["numerator"], 17)
-        self.assertEqual(metrics_by_code["m2_evidence_recall"]["denominator"], 17)
-        self.assertEqual(metrics_by_code["m3_evidence_selection"]["numerator"], 17)
-        self.assertEqual(metrics_by_code["m3_evidence_selection"]["denominator"], 17)
-        # 6 题可以直出，另两条集团专用 FAQ 需要在回答中说明适用范围。
-        self.assertEqual(metrics_by_code["m4_first_draft_pass"]["numerator"], 11)
-        self.assertEqual(metrics_by_code["m4_first_draft_pass"]["denominator"], 11)
-        # 独立离线运行没有语义复核器，需复核的好稿按待判单列。
-        self.assertEqual(metrics_by_code["m5_verifier_contrast"]["numerator"], 0)
-        self.assertEqual(metrics_by_code["m5_verifier_contrast"]["denominator"], 4)
-
-        diag = report["diagnostics"]  # type: ignore[index]
-        self.assertEqual(diag["m1_failed_ids"], [])
-        self.assertEqual(diag["m2_failed_ids"], [])
-        self.assertEqual(diag["m3_failed_ids"], [])
-        self.assertEqual(diag["m4_failed_ids"], [])
-        self.assertEqual(len(diag["m5_undecided_ids"]), 4)
-        self.assertEqual(diag["m5_missed_bad_ids"], [])
-        self.assertEqual(diag["m5_false_alarm_good_ids"], [])
+    async def test_historical_questions_are_not_scored(self) -> None:
+        report = await EvaluationRunner().run_golden_17_suite()
+        questions = report["questions"]
+        self.assertEqual(len({q.case_id for q in HISTORICAL_17_QUESTIONS}), 17)
+        self.assertEqual(len(questions), 17)
+        self.assertTrue(all(set(item) == {"case_id", "question"} for item in questions))
+        self.assertEqual(report["status"], "not_scored")
+        self.assertEqual(report["scored_sample_count"], 0)
+        self.assertEqual(report["metrics"], [])
 
 
 if __name__ == "__main__":

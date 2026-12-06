@@ -14,7 +14,7 @@ class UserRole(StrEnum):
 
 
 class CardLiabilityType(StrEnum):
-    """卡片承债类型（决定可办业务范围，如个人承债卡可调临额、单位承债卡可调固额）."""
+    """卡片承债类型，用于匹配当前知识条目的适用范围。"""
 
     PERSONAL = "personal_liability"  # 个人承债卡
     CORPORATE = "corporate_liability"  # 单位承债卡

@@ -36,19 +36,11 @@ class PrecheckRulesTest(unittest.TestCase):
         self.assertIn("copied_static_manual_example_value", v2)
         self.assertIn("unconditional_immediate_effect_without_approval_premise", v2)
 
-    def test_passes_compliant_good_draft(self) -> None:
-        good_draft = (
-            "1. **适用前提**：仅支持个人承债商务卡；企业授权人或已分配临时额度调整权限的普通用户可发起。\n"
-            "2. **菜单入口**：登录商务卡企业服务平台，进入「业务办理 - 调整临时额度」页面。\n"
-            "3. **具体动作**：通过姓名、员工编号或卡号筛选目标持卡账户，点击「调整」输入申请额度与起止有效期后提交。\n"
-            "4. **生效条件**：若企业已配置复核或二级复核审批流程，须待审批人复核通过后生效；若未配置审批流，授权人提交后实时生效。"
-        )
-        violations = evaluate_draft_rules(
-            good_draft,
-            user_raw_query="如何调整员工的临时额度？",
-            target_object="临时额度",
-        )
-        self.assertEqual(violations, [])
+    def test_precheck_allows_steps_from_a_controlled_source(self) -> None:
+        source = "在测试页面选择目标账户，点击「申请调整」。复核通过后立即生效。"
+        self.assertEqual(evaluate_draft_rules(
+            source, user_raw_query="怎样在测试页面申请调整？", evidence_corpus=source
+        ), [])
 
 
 if __name__ == "__main__":

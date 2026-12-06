@@ -17,10 +17,12 @@ from dataclasses import dataclass
 from esp_agent.domain.enums import CardLiabilityType, CardStatus, UserRole
 from esp_agent.domain.schemas import (
     BusinessConditions,
+    EvidenceRef,
     PartExtraction,
     PartRetrievalDecision,
 )
-from esp_agent.understanding.normalizer import detect_action_label
+from esp_agent.rag.evidence_filter import covers_requested_action, enrich_evidence_metadata
+from esp_agent.understanding.normalizer import detect_action_label, extract_explicit_user_conditions
 from esp_agent.understanding.taxonomy import is_explicitly_out_of_domain, match_topic_spec
 
 _NORM_PUNCT_RE = re.compile(r"[\s？?。！!，,、：:；;“”\"'（）()]+")
@@ -102,18 +104,17 @@ class RecommendationFilterEngine:
         )
         answered_topic_actions = {(p.topic, p.action) for p in current_parts}
 
-        # 汇总当前轮次已确认条件与有权威依据支撑的主题集合
         merged_conds = self._merge_active_conditions(current_parts)
-        grounded_topics: set[str] = set()
-        for p, d in zip(current_parts, decisions, strict=False):
-            if d.adopted_evidences or d.direct_standard_answer:
-                grounded_topics.add(p.topic)
-        for card in published_followup_cards:
-            if (
-                getattr(card, "status", "") == CardStatus.PUBLISHED.value
-                and getattr(card, "source_refs_json", None)
-            ):
-                grounded_topics.add(str(getattr(card, "topic", "")))
+        part_by_seq = {p.seq: p for p in current_parts}
+        evidence_by_topic: dict[str, list[tuple[PartExtraction, EvidenceRef]]] = {}
+        for decision in decisions:
+            part = part_by_seq.get(decision.part_seq)
+            if part is None:
+                continue
+            for ev in decision.adopted_evidences:
+                ev = enrich_evidence_metadata(ev)
+                if self._is_condition_compatible(merged_conds, ev.applicable_conditions):
+                    evidence_by_topic.setdefault(part.topic, []).append((part, ev))
 
         accepted: list[FollowupCandidate] = []
         seen_keys: set[str] = set()
@@ -133,25 +134,29 @@ class RecommendationFilterEngine:
             q_text = str(getattr(card, "display_question", "")).strip()
             if not q_text:
                 continue
+            card_cond = BusinessConditions.model_validate(
+                getattr(card, "conditions_json", {}) or {}
+            )
+            explicit, _ = extract_explicit_user_conditions(q_text)
+            if not all(
+                self._is_condition_compatible(merged_conds, cond) for cond in (card_cond, explicit)
+            ):
+                continue
             q_key = _normalize_question_key(q_text)
             aliases = [
-                _normalize_question_key(str(a))
-                for a in (getattr(card, "aliases_json", None) or [])
+                _normalize_question_key(str(a)) for a in (getattr(card, "aliases_json", None) or [])
             ]
 
             # 禁推类 1：刚答过（含同义问法或同主题同动作）
-            if q_key in answered_keys or q_key in seen_keys or any(a in answered_keys for a in aliases):
+            if (
+                q_key in answered_keys
+                or q_key in seen_keys
+                or any(a in answered_keys for a in aliases)
+            ):
                 continue
             card_topic = str(getattr(card, "topic", ""))
             card_action = detect_action_label(q_text)
             if (card_topic, card_action) in answered_topic_actions:
-                continue
-
-            # 禁推类 2：与当前卡种/角色不符
-            card_cond = BusinessConditions.model_validate(
-                getattr(card, "conditions_json", None) or {}
-            )
-            if not self._is_condition_compatible(merged_conds, card_cond, q_text):
                 continue
 
             # 禁推类 3：诱导代查具体数据或代办
@@ -159,6 +164,7 @@ class RecommendationFilterEngine:
                 continue
 
             seen_keys.add(q_key)
+            seen_keys.update(aliases)
             accepted.append(
                 FollowupCandidate(
                     card_id=int(getattr(card, "id")),
@@ -188,7 +194,7 @@ class RecommendationFilterEngine:
             if is_explicitly_out_of_domain(q_text):
                 continue
             spec = match_topic_spec(q_text)
-            if spec is None or spec.topic not in grounded_topics:
+            if spec is None or spec.topic not in evidence_by_topic:
                 continue
 
             cand_action = detect_action_label(q_text)
@@ -196,16 +202,37 @@ class RecommendationFilterEngine:
                 continue
 
             # 禁推类 2：与当前已确认卡种/角色冲突（例如当前为单位承债卡，禁止推荐个人承债卡调临额）
-            inferred_cond = self._infer_question_condition(q_text, spec.topic)
-            if not self._is_condition_compatible(merged_conds, inferred_cond, q_text):
+            explicit, _ = extract_explicit_user_conditions(q_text)
+            if not self._is_condition_compatible(merged_conds, explicit):
                 continue
 
+            supporting = next(
+                (
+                    ev
+                    for part, ev in evidence_by_topic[spec.topic]
+                    if self._is_condition_compatible(explicit, ev.applicable_conditions)
+                    and covers_requested_action(
+                        part.model_copy(update={"question_text": q_text, "action": cand_action}),
+                        ev.snippet,
+                    )
+                ),
+                None,
+            )
+            if supporting is None:
+                continue
             seen_keys.add(q_key)
             accepted.append(
                 FollowupCandidate(
                     card_id=None,
                     display_text=q_text,
-                    basis={"topic": spec.topic, "action": cand_action},
+                    basis={
+                        "topic": spec.topic,
+                        "action": cand_action,
+                        "entry_id": supporting.entry_id,
+                        "source_kind": supporting.source_kind.value,
+                        "route_key": supporting.route_key.value,
+                        "version": supporting.version,
+                    },
                 )
             )
 
@@ -227,35 +254,14 @@ class RecommendationFilterEngine:
         return merged
 
     @staticmethod
-    def _infer_question_condition(q_text: str, topic: str) -> BusinessConditions:
-        cond = BusinessConditions()
-        if "个人承债" in q_text or topic == "temp_limit_adjust":
-            # 临时额度调整仅适用于个人承债商务卡：若当前已知是单位承债卡，不应推荐“如何批量调整临时额度”
-            if "单位承债" not in q_text:
-                cond.liability_type = CardLiabilityType.PERSONAL
-        elif "单位承债" in q_text:
-            cond.liability_type = CardLiabilityType.CORPORATE
-
-        if "授权人" in q_text and "普通用户" not in q_text:
-            cond.user_role = UserRole.AUTHORIZER
-        return cond
-
-    @staticmethod
     def _is_condition_compatible(
         active: BusinessConditions,
         candidate: BusinessConditions,
-        q_text: str,
     ) -> bool:
         if (
             active.liability_type != CardLiabilityType.UNKNOWN
             and candidate.liability_type != CardLiabilityType.UNKNOWN
             and active.liability_type != candidate.liability_type
-        ):
-            return False
-
-        # 若当前已知为单位承债卡，剔除任何临时额度操作类推荐（实测单位承债卡不支持调临额）
-        if active.liability_type == CardLiabilityType.CORPORATE and (
-            "临时额度" in q_text or "临额" in q_text
         ):
             return False
 

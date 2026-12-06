@@ -58,6 +58,7 @@ from esp_agent.domain.schemas import (
     TurnIntakeOutcome,
     VerificationVerdict,
 )
+from esp_agent.evaluation.historical_questions import HISTORICAL_17_QUESTIONS
 from esp_agent.main import create_esp_app
 from esp_agent.ops.card_governance import CardVerificationSpec, validate_card_transition_and_gate
 from esp_agent.rag.dual_retriever import DualTrackRetriever
@@ -703,7 +704,7 @@ class _FakeRAGClient:
                         route_key=route_key,
                         entry_id="qa_ds_apply_01",
                         title="如何申请数据服务？",
-                        snippet="确定一家公司作为出账主体签署《集团型收费的数据服务申请函》（2-9家3万元/年，10家及以上4万元/年），其余成员公司签署免费申请函，连同业务处理单寄送卡中心客服开通。",
+                        snippet="集团型客户可在测试入口填写数据服务申请表并提交。",
                         score=0.95,
                     )
                 ],
@@ -890,7 +891,7 @@ class FullDesignComplianceAuditE2ETest(unittest.IsolatedAsyncioTestCase):
     """全链路设计文档一致性审查与修复回归测试."""
 
     def _build_test_app(
-        self, scripted_drafts: list[str] | None = None
+        self, scripted_drafts: list[str] | None = None, *, rag_client=None
     ) -> tuple[Any, _InMemoryState, _ScriptedDraftPort]:
         settings = Settings(
             db_dsn=SecretStr("mysql+asyncmy://u:p@tdsql.internal:6666/esp_db"),
@@ -905,7 +906,7 @@ class FullDesignComplianceAuditE2ETest(unittest.IsolatedAsyncioTestCase):
         issue_repo = _MemIssueRepo(st)
         trace_repo = _MemTraceRepo(st)
         ops_repo = _MemOpsRepo(st)
-        retriever = DualTrackRetriever(_FakeRAGClient())
+        retriever = DualTrackRetriever(rag_client or _FakeRAGClient())
         draft_port = _ScriptedDraftPort(drafts=list(scripted_drafts or []))
 
         orchestrator = CustomerServiceOrchestrator(
@@ -955,12 +956,45 @@ class FullDesignComplianceAuditE2ETest(unittest.IsolatedAsyncioTestCase):
             app,
             "POST",
             "/evaluate/run",
-            {"batch_tag": "audit_golden_17"},
+            {"batch_tag": "historical_questions_smoke"},
         )
         self.assertEqual(code, 200)
         eval_json = json.loads(eval_raw)
-        self.assertEqual(eval_json["status"], "completed")
-        self.assertEqual(len(eval_json["metrics"]), 5)
+        self.assertEqual(eval_json["status"], "not_scored")
+        self.assertEqual(eval_json["metrics"], [])
+        self.assertEqual(len(eval_json["questions"]), 17)
+
+    async def test_historical_questions_with_empty_knowledge(self) -> None:
+        """相同的双路无命中条件下，逐个原问检查客服出口与落库。"""
+
+        class EmptyKnowledge:
+            async def search_single_track(self, *, query, source_kind, route_key, top_k=None):
+                return SingleTrackSearchResult(
+                    source_kind=source_kind,
+                    route_key=route_key,
+                    status=SearchStatus.NO_HIT,
+                    query_used=query,
+                )
+
+        app, state, _ = self._build_test_app(rag_client=EmptyKnowledge())
+        for case in HISTORICAL_17_QUESTIONS:
+            with self.subTest(case_id=case.case_id):
+                code, body = await _call_asgi(
+                    app,
+                    "POST",
+                    "/agent/chat",
+                    {
+                        "user_id": "replay",
+                        "cornum": "test_replay",
+                        "session_id": case.case_id,
+                        "client_request_id": case.case_id,
+                        "query": case.question,
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(body)["reply_kind"], ReplyKind.CS_HANDOFF.value)
+        self.assertEqual(len(state.turns), len(HISTORICAL_17_QUESTIONS))
+        self.assertTrue(all(t.state == TurnState.PUBLISHED.value for t in state.turns.values()))
 
     async def test_audit2_fast_direct_qa_sse_replay_completeness_and_http_403_409(self) -> None:
         """审查项 2：快通道直出跳过生成、断线重放完整携带 `issue_ids` + `recommendations`，异文冲突 409、越权 403."""
@@ -1079,7 +1113,7 @@ class FullDesignComplianceAuditE2ETest(unittest.IsolatedAsyncioTestCase):
         """审查项 3：草稿跑偏触发 `RESELECT_EVIDENCE` 后，坏稿不外泄且 `t_agent_search` 落库最终重选证据."""
         bad_first = "进入「员工编号管理」模块点击批量更新下载员工编号模板。"
         good_second = (
-            "1. 适用前提：仅支持个人承债商务卡。2. 菜单入口：进入「业务办理-调整临时额度」。"
+            "1. 适用前提：个人承债商务卡可在「业务办理-调整临时额度」设置临时额度。2. 菜单入口：进入「业务办理-调整临时额度」。"
             "3. 操作动作：勾选多笔点击「批量调整」设置临时额度（最高20,000元）。"
             "4. 生效条件：若企业已配置复核审批流须待审批通过后生效；未配置审批流时授权人提交实时生效。"
         )

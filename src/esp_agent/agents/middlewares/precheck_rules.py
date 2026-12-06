@@ -16,11 +16,9 @@ from esp_agent.utils.text_clean import has_manual_section_leak
 from esp_agent.verification.rule_verifier import (
     _check_approval_premise_proximity,
     _extract_normalized_numeric_claims,
+    has_unsupported_example,
 )
 
-_EXAMPLE_NUM_RE = re.compile(
-    r"(?:固定额度为?\s*10[,，]?000\s*元|(?:当前)?额度使用率\s*0%|如\s*B\s*公司作为出账主体)"
-)
 _SPECULATIVE_RE = re.compile(r"(?:手册未明确提及|手册未直接提及|根据商务卡常规管理逻辑)")
 
 
@@ -39,8 +37,7 @@ def evaluate_draft_rules(
     if has_manual_section_leak(draft_text):
         violations.append("leaked_manual_section_number")
 
-    normalized_query = user_raw_query.replace(",", "").replace("，", "")
-    if _EXAMPLE_NUM_RE.search(draft_text) and "10000" not in normalized_query:
+    if has_unsupported_example(draft_text, evidence_corpus):
         violations.append("copied_static_manual_example_value")
 
     if evidence_corpus:

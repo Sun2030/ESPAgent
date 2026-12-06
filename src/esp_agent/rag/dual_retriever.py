@@ -297,9 +297,9 @@ class DualTrackRetriever:
 
             had_distractors = bool(rejected_std or rejected_manual)
             note = (
-                f"现有资料未找到与「{part.target_object}」直接匹配的规则或步骤（已自动排除相似名称的其他业务干扰）。"
+                f"本次检索取得的资料未能核实「{part.target_object}」在当前条件下的规则或步骤。"
                 if had_distractors
-                else f"当前知识库暂无「{part.target_object}」的明确业务规则或操作路径依据。"
+                else f"本次检索未取得「{part.target_object}」的业务规则或操作步骤。"
             )
             return PartRetrievalDecision(
                 part_seq=part.seq,
@@ -369,20 +369,22 @@ class DualTrackRetriever:
         """检测已选证据是否存在条件或操作路径缺口（如问单位承债卡但现有证据仅提及个人承债卡）."""
         joined = "\n".join(f"{e.title} {e.snippet}" for e in adopted)
 
-        # 典型实测案例：问“单位承债卡片能否调整临时额度”，资料仅提及“个人承债商务卡”支持调临额
-        if (
-            part.known_conditions.liability_type == CardLiabilityType.CORPORATE
-            and "单位承债" not in joined
-            and "公司承债" not in joined
-            and "个人承债" in joined
-        ):
-            return "现有知识库资料仅明确记载了「个人承债商务卡」的相关规则，暂未提及「单位承债商务卡」支持该操作。"
+        requested = part.known_conditions.liability_type
+        scopes = {ev.applicable_conditions.liability_type for ev in adopted}
+        card_labels = {
+            CardLiabilityType.CORPORATE: "单位承债商务卡",
+            CardLiabilityType.PERSONAL: "个人承债商务卡",
+        }
+        if requested in card_labels and len(scopes) == 1 and requested not in scopes:
+            covered = next(iter(scopes))
+            if covered in card_labels:
+                return f"本次取得的资料仅覆盖「{card_labels[covered]}」，「{card_labels[requested]}」的适用规则待核实。"
 
         # 典型实测案例：问“公司快到期积分如何查询”，若资料仅提功能存在却无任何具体菜单/按钮描述
         if requested_action(part) == "query" and not any(
             ui_kw in joined for ui_kw in ("进入", "点击", "页签", "页面", "菜单", "展开")
         ):
-            return "现有资料仅说明平台具备该查询能力，暂缺更细粒度的页面按钮路径描述。"
+            return "本次取得的资料尚未说明该查询的具体操作入口。"
 
         if adopted and not any(scope_evidence_for_answer(part, ev, ev.snippet) for ev in adopted):
             return f"现有资料未能核实您所问「{part.question_text}」在当前条件下的办理规则。"

@@ -1,26 +1,49 @@
-"""离线单环节隔离评测路由（支持直接执行内置 17 组实测问答黄金基准集）."""
+"""独立标注批次的离线评测入口。"""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request, status
+import logging
 
-from esp_agent.api.deps import get_container
-from esp_agent.evaluation.runner import EvaluationRunner
-from esp_agent.evaluation.schemas import OfflineEvalTriggerRequest
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
+
+from esp_agent.evaluation.historical_questions import HISTORICAL_DATASET, LEGACY_DATASET_ALIAS
+from esp_agent.evaluation.runner import EvaluationRunner, historical_report
+from esp_agent.evaluation.schemas import OfflineEvalTriggerRequest, ReviewedEvaluationDataset
 from esp_agent.verification import AgentScopeExecutionAdapter
 
 router = APIRouter(prefix="/evaluate", tags=["evaluation"])
+logger = logging.getLogger(__name__)
 
 
-@router.post("/run", status_code=status.HTTP_200_OK)
-async def trigger_offline_evaluation(req: OfflineEvalTriggerRequest, request: Request) -> dict[str, object]:
-    """执行离线单环节隔离评测（指标 1~5），返回分子/分母双显指标报告与失败诊断列表."""
-    factory = get_container(request).agent_factory
-    runner = EvaluationRunner(AgentScopeExecutionAdapter(factory) if factory else None)
-    report = await runner.run_golden_17_suite(stages=req.stages)
-    return {
-        "batch_tag": req.batch_tag,
-        "dataset_path": req.dataset_path,
-        "status": "completed",
-        **report,
-    }
+@router.post("/run")
+async def trigger_offline_evaluation(
+    req: OfflineEvalTriggerRequest, request: Request
+) -> dict[str, object]:
+    if req.dataset_path in (HISTORICAL_DATASET, LEGACY_DATASET_ALIAS):
+        return {"batch_tag": req.batch_tag, **historical_report()}
+    if not req.dataset_path.startswith("reviewed://"):
+        raise HTTPException(status_code=404, detail="未注册的评测数据集")
+
+    from esp_agent.api.deps import get_container
+
+    container = get_container(request)
+    batch_file = container.settings.reviewed_evaluation_file
+    if batch_file is None:
+        raise HTTPException(status_code=404, detail="尚未配置独立标注的评测批次")
+    try:
+        dataset = await run_in_threadpool(
+            lambda: ReviewedEvaluationDataset.model_validate_json(batch_file.read_bytes())
+        )
+    except (OSError, ValidationError) as exc:
+        logger.warning("独立标注评测批次不可读取或格式无效 (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="已配置的评测批次暂不可用") from exc
+    if req.dataset_path != f"reviewed://{dataset.dataset_id}":
+        raise HTTPException(status_code=404, detail="未注册的评测数据集")
+
+    reviewer = (
+        AgentScopeExecutionAdapter(container.agent_factory) if container.agent_factory else None
+    )
+    runner = EvaluationRunner(reviewer, retriever=container.dual_retriever)
+    return {"batch_tag": req.batch_tag, **await runner.run_reviewed(dataset, req.stages)}

@@ -34,12 +34,17 @@ from esp_agent.utils.text_clean import (
     strip_manual_section_numbers,
     strip_think_tags,
 )
-from esp_agent.verification.grounding import relevant_parts, unverified_claims
-
-# 截图中典型静态配图/手册示例数字：固定额度 10,000 元、使用率 0%
-_STATIC_MANUAL_EXAMPLE_RE = re.compile(
-    r"(?:固定额度为?\s*10[,，]?000\s*元|(?:当前)?额度使用率\s*0%|如\s*B\s*公司作为出账主体)"
+from esp_agent.verification.grounding import (
+    exclusive_card_scopes,
+    relevant_parts,
+    unverified_claims,
 )
+
+# 账户画面的额度与使用率不能用于断定通用产品规则。
+_ACCOUNT_FIGURE = re.compile(r"(?:固定额度(?:为|是)?|额度使用率(?:为|是)?)\s*\d[\d,.，]*\s*(?:元|%)")
+_EXAMPLE_CONTEXT = re.compile(r"示例|例如|举例|假设|截图|如图|图示|样例|示意")
+_EXAMPLE_COMPANY = re.compile(r"如\s*[A-Z]\s*公司作为出账主体")
+_GENERAL_RULE = re.compile(r"规定|约定|标准|统一|默认|上限|下限")
 # 提取带量词的关键业务数值（金额、万元、天数、月数、家数、百分比）
 _NUMERIC_CLAIM_RE = re.compile(
     r"(\d+(?:[,，]\d{3})*(?:\.\d+)?)\s*(万元|万/年|万|元|%|天|个工作日|个月|家)"
@@ -95,7 +100,7 @@ _WRONG_EMPLOYEE_ACTION = re.compile(
 )
 _CLAUSE_END = re.compile(r"[。！？；;\n]+")
 _GAP = re.compile(
-    r"(?:未|暂缺|缺少|不足|无法|尚无).{0,8}(?:核实|确认|说明|记载|依据|资料|路径|步骤|口径)|资料.{0,8}(?:未|缺)"
+    r"待核实|待确认|(?:未|暂缺|缺少|不足|无法|尚无).{0,8}(?:核实|确认|说明|记载|依据|资料|路径|步骤|口径)|资料.{0,8}(?:未|缺)"
 )
 _WORKFLOW_STATUS = ("审批中", "处理中")
 
@@ -131,9 +136,11 @@ def _approval_reversed(text: str, evidence: str) -> bool:
             return True
         for branch in re.split(r"[，,](?=(?:若|如|未|没有|已配置))", sentence):
             if _FLOW_ENABLED.search(branch) and _ASSERT_IMMEDIATE.search(branch):
-                if not re.search(
+                after_approval = re.search(
                     r"(?:审批|复核)(?:通过|完成|结果)后.{0,6}(?:即时|立即|实时)", branch
-                ):
+                )
+                explicit_exception = _REVIEW_BYPASS.search(branch) and branch in evidence
+                if not after_approval and not explicit_exception:
                     return True
             if _REVIEW_BYPASS.search(branch) and _APPROVAL_REQUIRED.search(evidence):
                 if (
@@ -146,6 +153,24 @@ def _approval_reversed(text: str, evidence: str) -> bool:
 
 def _answer_sentences(text: str) -> list[str]:
     return [s.strip() for s in _CLAUSE_END.split(text) if s.strip()]
+
+
+def _rule_text(evidence: Sequence[EvidenceRef]) -> str:
+    return "\n".join(ev.snippet for ev in evidence if not _EXAMPLE_CONTEXT.search(ev.title))
+
+
+def has_unsupported_example(text: str, evidence: str) -> bool:
+    if _EXAMPLE_COMPANY.search(text):
+        return True
+    for sentence in _answer_sentences(text):
+        if not _ACCOUNT_FIGURE.search(sentence):
+            continue
+        if _EXAMPLE_CONTEXT.search(sentence) or not _GENERAL_RULE.search(sentence):
+            return True
+        statement = re.sub(r"^\d+[.、]\s*", "", sentence)
+        if statement not in _answer_sentences(evidence):
+            return True
+    return False
 
 
 def _numeric_violations(text: str, evidence: str, query: str) -> set[str]:
@@ -196,6 +221,9 @@ def quote_supports_claim(claim: str, quote: str, source: str) -> bool:
     if not re.search(r"\w{2}", quote) or quote not in source:
         return False
     if _numeric_violations(claim, quote, "") or _approval_reversed(claim, quote):
+        return False
+    scopes = exclusive_card_scopes(claim)
+    if not scopes.issubset(exclusive_card_scopes(quote) & exclusive_card_scopes(source)):
         return False
     # Named menu items and buttons must occur in the cited text, including their qualifiers.
     return all(label in quote for label in re.findall(r"「([^」]+)」", claim))
@@ -277,7 +305,7 @@ class LayeredRuleVerifier:
             violations.append("prohibited_account_fact_assertion")
 
         # 3. 照抄手册静态示例数值检查（如固定额度 10,000 元、使用率 0%、如 B 公司）
-        if _STATIC_MANUAL_EXAMPLE_RE.search(draft_text):
+        if has_unsupported_example(draft_text, _rule_text(adopted_evidences)):
             violations.append("copied_static_manual_example_value")
 
         # 4. 关键业务金额/期限/比例原文出处对账（杜绝编造数字）
@@ -317,6 +345,9 @@ class LayeredRuleVerifier:
                 if relevant and not _GAP.search(relevant):
                     violations.append(f"missing_part_evidence:{part.seq}")
                 continue
+            supported_scopes = {scope for ev in refs for scope in exclusive_card_scopes(ev.snippet)}
+            if not exclusive_card_scopes(relevant).issubset(supported_scopes):
+                violations.append("unsupported_applicability:liability_type")
             if len(executable_parts) > 1:
                 unsupported = _numeric_violations(
                     relevant, "\n".join(e.snippet for e in refs), user_raw_query
@@ -554,6 +585,7 @@ class LayeredRuleVerifier:
         text: str,
         *,
         user_raw_query: str = "",
+        adopted_evidences: Sequence[EvidenceRef] = (),
     ) -> tuple[str, bool]:
         """对直出答复、澄清反问、有限答复与客服指引执行统一出站净化与安全终检."""
         cleaned = strip_manual_section_numbers(strip_think_tags(text)).strip()
@@ -563,11 +595,12 @@ class LayeredRuleVerifier:
             return cleaned, False
         if has_manual_section_leak(cleaned):
             return cleaned, False
-        if _STATIC_MANUAL_EXAMPLE_RE.search(cleaned):
+        source = _rule_text(adopted_evidences)
+        if has_unsupported_example(cleaned, source):
             return cleaned, False
         if any(phrase in cleaned for phrase in _SPECULATIVE_PHRASES):
             return cleaned, False
-        if _approval_reversed(cleaned, "") or not _check_approval_premise_proximity(cleaned):
+        if _approval_reversed(cleaned, source) or not _check_approval_premise_proximity(cleaned):
             return cleaned, False
         return cleaned, True
 
@@ -598,7 +631,9 @@ class LayeredRuleVerifier:
             for ev in d.adopted_evidences:
                 if ev.identity in {bad.identity for bad in d.conflict_evidences}:
                     continue
-                summary, safe = LayeredRuleVerifier.sanitize_and_verify_outbound_text(ev.snippet)
+                summary, safe = LayeredRuleVerifier.sanitize_and_verify_outbound_text(
+                    ev.snippet, adopted_evidences=[ev]
+                )
                 if not safe:
                     continue
                 # Keep complete source passages, including conditions that qualify an earlier step.
